@@ -1,0 +1,5 @@
+{
+  "name": "Lista de Compras Inteligente",
+  "description": "Gerencie sua lista de compras com facilidade, cálculo automático e fotos dos produtos.",
+  "requestFramePermissions": ["camera"]
+}
