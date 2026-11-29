@@ -1,4 +1,4 @@
-const CACHE_NAME = 'shopping-list-v2';
+const CACHE_NAME = 'shopping-list-v3';
 const ASSETS_TO_CACHE = [
   '/',
   '/index.html',
@@ -8,6 +8,7 @@ const ASSETS_TO_CACHE = [
   '/pwa-maskable-512x512.png',
   '/apple-touch-icon.png',
   '/assets/aistudio/fe8c9b3e-ecfc-4a71-9c0a-7f9c549932dd_d4f0788e.png',
+  '/assets/aistudio/790432af-dcca-4bcf-b62a-dc73a80b54f9_ce80c479.png',
   '/src/main.tsx',
   '/src/App.tsx',
   '/src/index.css'

@@ -32,7 +32,9 @@ import {
   Pencil,
   ArrowLeft,
   Calendar,
-  ScanBarcode
+  ScanBarcode,
+  Wallet,
+  AlertTriangle
 } from 'lucide-react';
 
 interface ShoppingItem {
@@ -54,6 +56,7 @@ interface ShoppingList {
   createdAt: string;
   items: ShoppingItem[];
   supermarketName?: string;
+  budget?: number;
 }
 
 interface ComparisonMarket {
@@ -197,6 +200,7 @@ export default function App() {
   // Modal and custom list states
   const [showNewListModal, setShowNewListModal] = useState(false);
   const [newListName, setNewListName] = useState('');
+  const [newListBudget, setNewListBudget] = useState('');
   const [showRenameModal, setShowRenameModal] = useState(false);
   const [renameListName, setRenameListName] = useState('');
   const [renameListId, setRenameListId] = useState('');
@@ -312,20 +316,30 @@ export default function App() {
     localStorage.setItem('shopping-entry-mode', entryMode);
   }, [entryMode]);
 
-  const createList = (name: string) => {
+  const createList = (name: string, budgetRaw?: string) => {
     if (!name.trim()) return;
+    const normalized = (budgetRaw || '').replace(',', '.').replace(/[^0-9.]/g, '');
+    const parsedBudget = parseFloat(normalized);
     const newListId = crypto.randomUUID();
     const newList: ShoppingList = {
       id: newListId,
       name: name.trim(),
       items: [],
-      createdAt: new Date().toISOString()
+      createdAt: new Date().toISOString(),
+      budget: !isNaN(parsedBudget) && parsedBudget > 0 ? parsedBudget : undefined
     };
     setLists([...lists, newList]);
     setActiveListId(newListId);
     setViewState('items');
     setNewListName('');
+    setNewListBudget('');
     setShowNewListModal(false);
+  };
+
+  const updateListBudget = (id: string, budget?: number) => {
+    setLists(prevLists => prevLists.map(list =>
+      list.id === id ? { ...list, budget: budget && budget > 0 ? budget : undefined } : list
+    ));
   };
 
   const deleteList = (id: string) => {
@@ -655,11 +669,22 @@ export default function App() {
   };
 
   return (
-    <div className="min-h-screen bg-neutral-50 text-neutral-900 font-sans selection:bg-orange-100 pb-32">
+    <div className="min-h-screen relative text-neutral-900 font-sans selection:bg-orange-100 pb-32">
+      {/* Background do aplicativo */}
+      <div className="fixed inset-0 z-0 pointer-events-none">
+        <img
+          src="/assets/aistudio/790432af-dcca-4bcf-b62a-dc73a80b54f9_ce80c479.png"
+          alt=""
+          aria-hidden="true"
+          className="w-full h-full object-cover object-center"
+        />
+        <div className="absolute inset-0 bg-gradient-to-b from-white/75 via-white/60 to-amber-50/70 backdrop-blur-[2px]" />
+      </div>
+
       <AnimatePresence>
         {showSplash && <SplashScreen durationMs={5000} onFinish={handleSplashFinish} />}
       </AnimatePresence>
-      <div className="max-w-2xl mx-auto px-4 py-12">
+      <div className="max-w-2xl mx-auto px-4 py-12 relative z-10">
         {/* Header */}
         <header className="mb-8 text-center">
           <AnimatePresence>
@@ -782,8 +807,8 @@ export default function App() {
                   <p className="text-neutral-500 text-sm mt-2">Dê um nome para a sua nova lista de preferência.</p>
                 </div>
 
-                <form onSubmit={(e) => { e.preventDefault(); createList(newListName); }} className="space-y-4">
-                  <div>
+                <form onSubmit={(e) => { e.preventDefault(); createList(newListName, newListBudget); }} className="space-y-4">
+                  <div className="space-y-3">
                     <input 
                       type="text" 
                       placeholder="Ex: Almoço de Domingo, Feira Geral..."
@@ -793,6 +818,18 @@ export default function App() {
                       className="w-full px-4 py-3 bg-neutral-50 border border-neutral-200 rounded-xl focus:outline-none focus:ring-2 focus:ring-orange-500/20 focus:border-orange-500 transition-all font-semibold text-neutral-850 text-sm"
                       id="input-name-nova-lista"
                     />
+                    <div className="flex items-center gap-2 px-4 py-2.5 bg-neutral-50 border border-neutral-200 rounded-xl focus-within:ring-2 focus-within:ring-orange-500/20 focus-within:border-orange-500">
+                      <Wallet size={16} className="text-neutral-400 flex-shrink-0" />
+                      <input
+                        type="text"
+                        inputMode="decimal"
+                        placeholder="Orçamento máximo em R$ (opcional)"
+                        value={newListBudget}
+                        onChange={(e) => setNewListBudget(e.target.value)}
+                        className="flex-1 bg-transparent text-sm font-semibold text-neutral-800 focus:outline-none"
+                        id="input-budget-nova-lista"
+                      />
+                    </div>
                   </div>
                   <div className="flex gap-2">
                     <button 
@@ -1030,6 +1067,7 @@ export default function App() {
               setRenameListName={setRenameListName}
               setShowRenameModal={setShowRenameModal}
               deleteList={deleteList}
+              onUpdateListBudget={updateListBudget}
               formatCurrency={formatCurrency}
             />
           ) : (
@@ -1124,6 +1162,46 @@ export default function App() {
                     id="input-nome-supermercado"
                   />
                 </div>
+
+                {/* Active List Budget Progress Bar */}
+                {activeList.budget && activeList.budget > 0 && (() => {
+                  const ratio = grandTotal / activeList.budget;
+                  const pct = Math.min(100, Math.round(ratio * 100));
+                  const isOver = grandTotal > activeList.budget;
+                  const isNear = !isOver && ratio >= 0.8;
+                  const diff = activeList.budget - grandTotal;
+                  return (
+                    <div className={`mt-4 p-3.5 rounded-2xl border ${
+                      isOver
+                        ? 'bg-red-50 border-red-200'
+                        : isNear
+                          ? 'bg-amber-50 border-amber-200'
+                          : 'bg-emerald-50/70 border-emerald-200'
+                    }`} id="active-list-budget-banner">
+                      <div className="flex items-center justify-between text-xs font-bold mb-1.5">
+                        <span className={`flex items-center gap-1.5 ${
+                          isOver ? 'text-red-700' : isNear ? 'text-amber-700' : 'text-emerald-700'
+                        }`}>
+                          {isOver || isNear ? <AlertTriangle size={14} /> : <Wallet size={14} />}
+                          {isOver
+                            ? `Orçamento estourado em ${formatCurrency(Math.abs(diff))}`
+                            : isNear
+                              ? `Atenção: ${Math.round(ratio * 100)}% do orçamento (restam ${formatCurrency(diff)})`
+                              : `Dentro do orçamento (restam ${formatCurrency(diff)})`}
+                        </span>
+                        <span className="text-neutral-600">{formatCurrency(activeList.budget)}</span>
+                      </div>
+                      <div className="w-full h-2 bg-white/80 rounded-full overflow-hidden">
+                        <div
+                          className={`h-full rounded-full transition-all duration-300 ${
+                            isOver ? 'bg-red-500' : isNear ? 'bg-amber-500' : 'bg-emerald-500'
+                          }`}
+                          style={{ width: `${pct}%` }}
+                        />
+                      </div>
+                    </div>
+                  );
+                })()}
               </section>
 
             {/* Add Item Form */}
@@ -1447,9 +1525,9 @@ export default function App() {
             {/* List Actions */}
             {items.length > 0 && (
               <div className="space-y-3 mb-6">
-                <div className="flex flex-wrap justify-between items-center gap-2 px-2">
-                  <h2 className="font-semibold text-neutral-500 flex items-center gap-2">
-                    Seus Itens <span className="bg-neutral-200 text-neutral-600 px-2 py-0.5 rounded-full text-xs">{items.length}</span>
+                <div className="flex flex-wrap justify-between items-center gap-2 px-4 py-2.5 bg-white/85 backdrop-blur-md rounded-2xl border border-white/80 shadow-xs">
+                  <h2 className="font-bold text-neutral-700 flex items-center gap-2 text-sm">
+                    Seus Itens <span className="bg-neutral-200/80 text-neutral-700 px-2 py-0.5 rounded-full text-xs">{items.length}</span>
                   </h2>
                   <div className="flex items-center gap-2">
                     <button
@@ -1508,18 +1586,18 @@ export default function App() {
                 return (
                   <div key={group.id} className="space-y-3">
                     {/* Category Header */}
-                    <div className="flex items-center justify-between px-3 pt-2">
+                    <div className="flex items-center justify-between px-3.5 py-2 bg-white/80 backdrop-blur-md rounded-xl border border-white/70 shadow-2xs">
                       <div className="flex items-center gap-2">
                         <span className={`w-2.5 h-2.5 rounded-full ${group.dotColor}`} />
-                        <h3 className="text-xs font-bold text-neutral-500 uppercase tracking-wider">
+                        <h3 className="text-xs font-bold text-neutral-700 uppercase tracking-wider">
                           {group.name}
                         </h3>
-                        <span className="bg-neutral-200 text-neutral-600 px-2 py-0.5 rounded-full text-[10px] font-bold">
+                        <span className="bg-neutral-200/80 text-neutral-700 px-2 py-0.5 rounded-full text-[10px] font-bold">
                           {group.items.length}
                         </span>
                       </div>
-                      <span className="text-xs font-bold text-neutral-400">
-                        Subtotal: <span className="text-neutral-600">{formatCurrency(categoryTotal)}</span>
+                      <span className="text-xs font-bold text-neutral-500">
+                        Subtotal: <span className="text-neutral-800">{formatCurrency(categoryTotal)}</span>
                       </span>
                     </div>
 
@@ -1856,12 +1934,12 @@ export default function App() {
                 <motion.div 
                   initial={{ opacity: 0 }}
                   animate={{ opacity: 1 }}
-                  className="text-center py-20 bg-neutral-100/50 rounded-3xl border-2 border-dashed border-neutral-200"
+                  className="text-center py-20 bg-white/85 backdrop-blur-md rounded-3xl border-2 border-dashed border-neutral-200/90 shadow-xs"
                 >
                   <div className="text-neutral-300 mb-4 flex justify-center">
                     <ShoppingCart size={48} />
                   </div>
-                  <p className="text-neutral-400 font-medium">Sua lista está vazia.</p>
+                  <p className="text-neutral-600 font-semibold">Sua lista está vazia.</p>
                   <p className="text-neutral-400 text-sm">Adicione itens para começar.</p>
                 </motion.div>
               )}
@@ -2080,9 +2158,9 @@ export default function App() {
               </AnimatePresence>
 
               {comparisonItems.length === 0 && (
-                <div className="text-center py-12 text-neutral-400">
-                  <ArrowLeftRight size={48} className="mx-auto mb-4 opacity-20" />
-                  <p>Adicione produtos para comparar preços entre mercados.</p>
+                <div className="text-center py-12 bg-white/85 backdrop-blur-md rounded-3xl border border-white/80 shadow-xs text-neutral-500">
+                  <ArrowLeftRight size={48} className="mx-auto mb-4 opacity-30" />
+                  <p className="font-medium">Adicione produtos para comparar preços entre mercados.</p>
                 </div>
               )}
             </div>
@@ -2098,7 +2176,27 @@ export default function App() {
           >
             <div>
               <p className="text-neutral-400 text-xs font-semibold uppercase tracking-widest mb-1">Total da Compra</p>
-              <p className="text-3xl font-bold">{formatCurrency(grandTotal)}</p>
+              <p className={`text-3xl font-bold ${
+                activeList.budget && activeList.budget > 0 && grandTotal > activeList.budget
+                  ? 'text-red-400'
+                  : activeList.budget && activeList.budget > 0 && grandTotal / activeList.budget >= 0.8
+                    ? 'text-amber-400'
+                    : 'text-white'
+              }`}>{formatCurrency(grandTotal)}</p>
+              {activeList.budget && activeList.budget > 0 && (
+                <p className={`text-xs font-semibold mt-1 flex items-center gap-1 ${
+                  grandTotal > activeList.budget
+                    ? 'text-red-400'
+                    : grandTotal / activeList.budget >= 0.8
+                      ? 'text-amber-300'
+                      : 'text-emerald-400'
+                }`}>
+                  <Wallet size={12} />
+                  {grandTotal > activeList.budget
+                    ? `Acima do orçamento de ${formatCurrency(activeList.budget)}`
+                    : `Orçamento: ${formatCurrency(activeList.budget)}`}
+                </p>
+              )}
               {unpricedCount > 0 && (
                 <p className="text-orange-400 text-xs font-semibold mt-1">
                   {unpricedCount} {unpricedCount === 1 ? 'produto ainda sem valor' : 'produtos ainda sem valor'}
