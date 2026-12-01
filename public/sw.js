@@ -1,4 +1,4 @@
-const CACHE_NAME = 'shopping-list-v3';
+const CACHE_NAME = 'shopping-list-v4';
 const ASSETS_TO_CACHE = [
   '/',
   '/index.html',
@@ -8,10 +8,7 @@ const ASSETS_TO_CACHE = [
   '/pwa-maskable-512x512.png',
   '/apple-touch-icon.png',
   '/assets/aistudio/fe8c9b3e-ecfc-4a71-9c0a-7f9c549932dd_d4f0788e.png',
-  '/assets/aistudio/790432af-dcca-4bcf-b62a-dc73a80b54f9_ce80c479.png',
-  '/src/main.tsx',
-  '/src/App.tsx',
-  '/src/index.css'
+  '/assets/aistudio/790432af-dcca-4bcf-b62a-dc73a80b54f9_ce80c479.png'
 ];
 
 // Install event - cache assets
@@ -40,15 +37,17 @@ self.addEventListener('activate', (event) => {
   self.clients.claim();
 });
 
-// Fetch event - network first, fallback to cache
+// Fetch event - network first, fallback to cache (skip non-GET and /api/)
 self.addEventListener('fetch', (event) => {
-  // Skip cross-origin requests
-  if (!event.request.url.startsWith(self.location.origin)) return;
+  if (event.request.method !== 'GET') return;
+
+  const url = new URL(event.request.url);
+  if (url.origin !== self.location.origin) return;
+  if (url.pathname.startsWith('/api/')) return;
 
   event.respondWith(
     fetch(event.request)
       .then((response) => {
-        // If valid response, clone and cache it
         if (response && response.status === 200 && response.type === 'basic') {
           const responseToCache = response.clone();
           caches.open(CACHE_NAME).then((cache) => {
@@ -58,7 +57,6 @@ self.addEventListener('fetch', (event) => {
         return response;
       })
       .catch(() => {
-        // If network fails, try cache
         return caches.match(event.request);
       })
   );

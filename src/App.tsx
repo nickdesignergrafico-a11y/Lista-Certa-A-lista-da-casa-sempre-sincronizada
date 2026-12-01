@@ -34,8 +34,11 @@ import {
   Calendar,
   ScanBarcode,
   Wallet,
-  AlertTriangle
+  AlertTriangle,
+  Sparkles,
+  Loader2
 } from 'lucide-react';
+import { categorizeProductsWithAI } from './utils/aiCategorize';
 
 interface ShoppingItem {
   id: string;
@@ -127,6 +130,54 @@ function QuickPriceInput({
   );
 }
 
+function QuickWeightInput({
+  quantity,
+  itemName,
+  id,
+  onChangeWeight,
+}: {
+  quantity: number;
+  itemName: string;
+  id: string;
+  onChangeWeight: (raw: string) => void;
+}) {
+  const formatWeightText = (val: number) =>
+    val > 0 ? val.toString().replace('.', ',') : '';
+  const [text, setText] = useState(formatWeightText(quantity));
+  const [focused, setFocused] = useState(false);
+
+  useEffect(() => {
+    if (!focused) {
+      setText(formatWeightText(quantity));
+    }
+  }, [quantity, focused]);
+
+  return (
+    <div className="flex items-center gap-1 bg-emerald-50/70 border border-emerald-200 rounded-xl px-2 py-1.5 focus-within:border-emerald-500 focus-within:ring-2 focus-within:ring-emerald-500/20">
+      <input
+        type="text"
+        inputMode="decimal"
+        placeholder="0,000"
+        value={text}
+        onFocus={() => setFocused(true)}
+        onBlur={() => {
+          setFocused(false);
+          onChangeWeight(text);
+        }}
+        onChange={(e) => {
+          const val = e.target.value;
+          setText(val);
+          onChangeWeight(val);
+        }}
+        className="w-14 bg-transparent text-right text-sm font-bold text-emerald-900 focus:outline-none"
+        aria-label={`Peso em kg de ${itemName}`}
+        id={id}
+      />
+      <span className="text-[11px] font-bold text-emerald-600">kg</span>
+    </div>
+  );
+}
+
 export default function App() {
   const [showSplash, setShowSplash] = useState(true);
   const handleSplashFinish = useCallback(() => setShowSplash(false), []);
@@ -175,14 +226,21 @@ export default function App() {
 
   const items = activeList.items;
 
+  const updateItemsForList = useCallback(
+    (targetListId: string, newItemsOrFn: ShoppingItem[] | ((prev: ShoppingItem[]) => ShoppingItem[])) => {
+      setLists(prevLists => prevLists.map(list => {
+        if (list.id === targetListId) {
+          const nextItems = typeof newItemsOrFn === 'function' ? newItemsOrFn(list.items) : newItemsOrFn;
+          return { ...list, items: nextItems };
+        }
+        return list;
+      }));
+    },
+    []
+  );
+
   const setItems = (newItemsOrFn: ShoppingItem[] | ((prev: ShoppingItem[]) => ShoppingItem[])) => {
-    setLists(prevLists => prevLists.map(list => {
-      if (list.id === activeList.id) {
-        const nextItems = typeof newItemsOrFn === 'function' ? newItemsOrFn(list.items) : newItemsOrFn;
-        return { ...list, items: nextItems };
-      }
-      return list;
-    }));
+    updateItemsForList(activeList.id, newItemsOrFn);
   };
 
   const supermarketName = activeList.supermarketName || '';
@@ -227,7 +285,8 @@ export default function App() {
       completedItems += list.items.filter(i => i.completed).length;
       list.items.forEach(item => {
         const multiplier = item.unitType === 'kg' ? 1 : (item.packageSize || 1);
-        totalValue += (item.price * item.quantity * multiplier);
+        const qty = Math.max(0, item.quantity || 0);
+        totalValue += (item.price * qty * multiplier);
       });
     });
 
@@ -275,7 +334,25 @@ export default function App() {
   const [fillPricesMode, setFillPricesMode] = useState(false);
   const [inlinePriceEditId, setInlinePriceEditId] = useState<string | null>(null);
   const [inlinePriceValue, setInlinePriceValue] = useState('');
+  const [inlineWeightEditId, setInlineWeightEditId] = useState<string | null>(null);
+  const [inlineWeightValue, setInlineWeightValue] = useState('');
   const quickInputRef = useRef<HTMLInputElement | null>(null);
+
+  // AI auto-categorization states
+  const [autoCategorizeAI, setAutoCategorizeAI] = useState<boolean>(() => {
+    const saved = localStorage.getItem('shopping-auto-categorize');
+    return saved === null ? true : saved === 'true';
+  });
+  const [aiError, setAiError] = useState<string | null>(null);
+  const [isOrganizingList, setIsOrganizingList] = useState(false);
+  const [categorizingIds, setCategorizingIds] = useState<Record<string, boolean>>({});
+  const [pendingAiIds, setPendingAiIds] = useState<Record<string, boolean>>({});
+  const [userPickedUnitType, setUserPickedUnitType] = useState(false);
+  const [userEditedQuantity, setUserEditedQuantity] = useState(false);
+  const pendingAiQueueRef = useRef<
+    Array<{ listId: string; item: ShoppingItem; manualUnitType?: boolean; manualQuantity?: boolean }>
+  >([]);
+  const pendingAiTimerRef = useRef<number | null>(null);
 
   // Comparison states
   const [newCompItemName, setNewCompItemName] = useState('');
@@ -315,6 +392,10 @@ export default function App() {
   useEffect(() => {
     localStorage.setItem('shopping-entry-mode', entryMode);
   }, [entryMode]);
+
+  useEffect(() => {
+    localStorage.setItem('shopping-auto-categorize', String(autoCategorizeAI));
+  }, [autoCategorizeAI]);
 
   const createList = (name: string, budgetRaw?: string) => {
     if (!name.trim()) return;
@@ -375,7 +456,11 @@ export default function App() {
     setEditItemName(item.name);
     setEditItemBrand(item.brand || '');
     setEditItemPrice(item.price ? item.price.toString() : '');
-    setEditItemQuantity(item.quantity ? item.quantity.toString() : '1');
+    setEditItemQuantity(
+      item.unitType === 'kg'
+        ? (item.quantity > 0 ? item.quantity.toString() : '')
+        : (item.quantity ? item.quantity.toString() : '1')
+    );
     setEditItemPackageSize(item.packageSize ? item.packageSize.toString() : '1');
     setEditItemUnitType(item.unitType || 'unit');
     setEditItemCategory(item.category || 'mercearia');
@@ -384,8 +469,11 @@ export default function App() {
   const saveEditedItem = (id: string) => {
     if (!editItemName.trim()) return;
     
-    const price = parseFloat(editItemPrice) || 0;
-    const quantity = parseFloat(editItemQuantity) || 1;
+    const price = parseFloat(editItemPrice.replace(',', '.')) || 0;
+    const parsedQuantity = parseFloat(editItemQuantity.replace(',', '.'));
+    const quantity = editItemUnitType === 'kg'
+      ? (!isNaN(parsedQuantity) && parsedQuantity > 0 ? parsedQuantity : 0)
+      : (!isNaN(parsedQuantity) && parsedQuantity >= 1 ? parsedQuantity : 1);
     const packageSize = parseInt(editItemPackageSize) || 1;
 
     setItems(prevItems => prevItems.map(item => {
@@ -411,13 +499,159 @@ export default function App() {
     setEditingItemId(null);
   };
 
+  const flushAiQueue = useCallback(async () => {
+    const batch = pendingAiQueueRef.current.splice(0);
+    if (batch.length === 0) return;
+
+    const byList = new Map<
+      string,
+      Array<{ item: ShoppingItem; manualUnitType?: boolean; manualQuantity?: boolean }>
+    >();
+    batch.forEach(({ listId, item, manualUnitType, manualQuantity }) => {
+      const existing = byList.get(listId);
+      if (existing) {
+        existing.push({ item, manualUnitType, manualQuantity });
+      } else {
+        byList.set(listId, [{ item, manualUnitType, manualQuantity }]);
+      }
+    });
+
+    for (const [targetListId, entries] of byList.entries()) {
+      const queuedIds = entries.map((e) => e.item.id);
+      try {
+        const results = await categorizeProductsWithAI(
+          entries.map(({ item }) => ({
+            name: item.name,
+            brand: item.brand,
+            barcode: item.barcode,
+          }))
+        );
+        const resolvedById = new Map<
+          string,
+          { category: string; unitType: 'unit' | 'kg'; manualUnitType?: boolean; manualQuantity?: boolean }
+        >();
+        results.forEach((r) => {
+          const target = entries[r.index];
+          if (target) {
+            resolvedById.set(target.item.id, {
+              category: r.category,
+              unitType: r.unitType,
+              manualUnitType: target.manualUnitType,
+              manualQuantity: target.manualQuantity,
+            });
+          }
+        });
+        if (resolvedById.size > 0) {
+          updateItemsForList(targetListId, (prev) =>
+            prev.map((item) => {
+              const resolved = resolvedById.get(item.id);
+              if (!resolved) return item;
+              const nextUnitType = resolved.manualUnitType ? item.unitType : resolved.unitType;
+              const nextQuantity =
+                nextUnitType === 'kg'
+                  ? (resolved.manualQuantity ? item.quantity : 0)
+                  : (item.quantity > 0 ? item.quantity : 1);
+              return {
+                ...item,
+                category: resolved.category,
+                unitType: nextUnitType,
+                quantity: nextQuantity,
+                packageSize: nextUnitType === 'kg' ? 1 : item.packageSize,
+              };
+            })
+          );
+        }
+      } catch (err) {
+        setAiError(
+          err instanceof Error
+            ? err.message
+            : 'Erro ao organizar produto automaticamente com IA.'
+        );
+      } finally {
+        setCategorizingIds((prev) => {
+          const next = { ...prev };
+          queuedIds.forEach((id) => {
+            delete next[id];
+          });
+          return next;
+        });
+        setPendingAiIds((prev) => {
+          const next = { ...prev };
+          queuedIds.forEach((id) => {
+            delete next[id];
+          });
+          return next;
+        });
+      }
+    }
+  }, [updateItemsForList]);
+
+  useEffect(() => {
+    return () => {
+      if (pendingAiTimerRef.current !== null) {
+        window.clearTimeout(pendingAiTimerRef.current);
+      }
+    };
+  }, []);
+
+  const enqueueItemsForAI = useCallback(
+    (
+      targetListId: string,
+      newItems: ShoppingItem[],
+      manualUnitType = false,
+      manualQuantity = false
+    ) => {
+      if (newItems.length === 0) return;
+      const ids = newItems.map((i) => i.id);
+      setCategorizingIds((prev) => {
+        const next = { ...prev };
+        ids.forEach((id) => {
+          next[id] = true;
+        });
+        return next;
+      });
+      setPendingAiIds((prev) => {
+        const next = { ...prev };
+        ids.forEach((id) => {
+          next[id] = true;
+        });
+        return next;
+      });
+
+      newItems.forEach((item) => {
+        pendingAiQueueRef.current.push({
+          listId: targetListId,
+          item,
+          manualUnitType,
+          manualQuantity,
+        });
+      });
+
+      if (pendingAiTimerRef.current !== null) {
+        window.clearTimeout(pendingAiTimerRef.current);
+      }
+      pendingAiTimerRef.current = window.setTimeout(() => {
+        pendingAiTimerRef.current = null;
+        void flushAiQueue();
+      }, 320);
+    },
+    [flushAiQueue]
+  );
+
   const addItem = (e: FormEvent) => {
     e.preventDefault();
     if (!newItemName.trim()) return;
 
-    const price = parseFloat(newItemPrice) || 0;
-    const quantity = parseFloat(newItemQuantity) || 1;
+    const price = parseFloat(newItemPrice.replace(',', '.')) || 0;
+    const parsedQty = parseFloat(newItemQuantity.replace(',', '.'));
+    const quantity = newItemUnitType === 'kg'
+      ? (!isNaN(parsedQty) && parsedQty > 0 && userEditedQuantity ? parsedQty : 0)
+      : (!isNaN(parsedQty) && parsedQty >= 1 ? parsedQty : 1);
     const packageSize = parseInt(newItemPackageSize) || 1;
+    const targetListId = activeList.id;
+    const shouldAutoCategorize = autoCategorizeAI && !isOffline;
+    const manualUnitType = userPickedUnitType;
+    const manualQuantity = userEditedQuantity;
 
     const newItem: ShoppingItem = {
       id: crypto.randomUUID(),
@@ -431,16 +665,23 @@ export default function App() {
       category: newItemCategory,
     };
 
-    setItems([newItem, ...items]);
+    updateItemsForList(targetListId, (prev) => [newItem, ...prev]);
     setNewItemName('');
     setNewItemBrand('');
     setNewItemPrice('');
     setNewItemQuantity('1');
     setNewItemPackageSize('1');
     setNewItemUnitType('unit');
-    // Mantém a categoria selecionada para que não mude sozinha ao adicionar múltiplos itens.
+    setUserPickedUnitType(false);
+    setUserEditedQuantity(false);
+    setAiError(null);
+    // Mantém a categoria selecionada para que não mude sozinha quando estiver no modo manual.
     if (entryMode === 'quick') {
       window.setTimeout(() => quickInputRef.current?.focus(), 20);
+    }
+
+    if (shouldAutoCategorize) {
+      enqueueItemsForAI(targetListId, [newItem], manualUnitType, manualQuantity);
     }
   };
 
@@ -455,6 +696,9 @@ export default function App() {
     e.preventDefault();
     if (parsedBatchLines.length === 0) return;
 
+    const targetListId = activeList.id;
+    const shouldAutoCategorize = autoCategorizeAI && !isOffline;
+
     const created: ShoppingItem[] = parsedBatchLines.map(name => ({
       id: crypto.randomUUID(),
       name,
@@ -466,8 +710,86 @@ export default function App() {
       category: newItemCategory,
     }));
 
-    setItems(prev => [...created.reverse(), ...prev]);
+    updateItemsForList(targetListId, (prev) => [...created.slice().reverse(), ...prev]);
     setBatchItemsText('');
+    setAiError(null);
+
+    if (shouldAutoCategorize) {
+      enqueueItemsForAI(targetListId, created, false, false);
+    }
+  };
+
+  const organizeListWithAI = async () => {
+    if (items.length === 0 || isOrganizingList) return;
+    if (isOffline) {
+      setAiError('Você está offline. Conecte-se à internet para organizar com a IA.');
+      return;
+    }
+
+    const targetListId = activeList.id;
+    const snapshot = items;
+    const snapshotIds = snapshot.map(i => i.id);
+
+    setIsOrganizingList(true);
+    setAiError(null);
+    setCategorizingIds(prev => {
+      const next = { ...prev };
+      snapshotIds.forEach(id => { next[id] = true; });
+      return next;
+    });
+
+    try {
+      const results = await categorizeProductsWithAI(
+        snapshot.map(item => ({
+          name: item.name,
+          brand: item.brand,
+          barcode: item.barcode,
+        }))
+      );
+      const resolvedById = new Map<string, { category: string; unitType: 'unit' | 'kg' }>();
+      results.forEach((r) => {
+        const target = snapshot[r.index];
+        if (target) {
+          resolvedById.set(target.id, { category: r.category, unitType: r.unitType });
+        }
+      });
+
+      if (resolvedById.size > 0) {
+        updateItemsForList(targetListId, (prev) =>
+          prev.map((item) => {
+            const resolved = resolvedById.get(item.id);
+            if (!resolved) return item;
+            const convertedToKg = resolved.unitType === 'kg' && item.unitType !== 'kg';
+            const convertedToUnit = resolved.unitType === 'unit' && item.unitType !== 'unit';
+            const nextQuantity = convertedToKg && item.quantity === 1
+              ? 0
+              : convertedToUnit && item.quantity <= 0
+                ? 1
+                : item.quantity;
+            return {
+              ...item,
+              category: resolved.category,
+              unitType: resolved.unitType,
+              quantity: nextQuantity,
+              packageSize: resolved.unitType === 'kg' ? 1 : item.packageSize,
+            };
+          })
+        );
+      }
+    } catch (err) {
+      setAiError(
+        err instanceof Error
+          ? err.message
+          : 'Não foi possível organizar os itens com a IA.'
+      );
+    } finally {
+      setIsOrganizingList(false);
+      setCategorizingIds(prev => {
+        const next = { ...prev };
+        snapshotIds.forEach(id => { delete next[id]; });
+        return next;
+      });
+    }
   };
 
   const updateItemPrice = (id: string, rawPrice: string) => {
@@ -497,6 +819,7 @@ export default function App() {
   };
 
   const startInlinePriceEdit = (item: ShoppingItem) => {
+    setInlineWeightEditId(null);
     setInlinePriceEditId(item.id);
     setInlinePriceValue(item.price > 0 ? item.price.toFixed(2).replace('.', ',') : '');
   };
@@ -512,6 +835,33 @@ export default function App() {
     setInlinePriceValue('');
   };
 
+  const updateItemWeight = (id: string, rawWeight: string) => {
+    const normalized = rawWeight.replace(',', '.').replace(/[^0-9.]/g, '');
+    const parsed = parseFloat(normalized);
+    const nextWeight = !isNaN(parsed) && parsed > 0 ? parsed : 0;
+
+    setItems(prevItems => prevItems.map(item =>
+      item.id === id ? { ...item, quantity: nextWeight } : item
+    ));
+  };
+
+  const startInlineWeightEdit = (item: ShoppingItem) => {
+    setInlinePriceEditId(null);
+    setInlineWeightEditId(item.id);
+    setInlineWeightValue(item.quantity > 0 ? item.quantity.toString().replace('.', ',') : '');
+  };
+
+  const commitInlineWeightEdit = (id: string) => {
+    updateItemWeight(id, inlineWeightValue);
+    setInlineWeightEditId(null);
+    setInlineWeightValue('');
+  };
+
+  const cancelInlineWeightEdit = () => {
+    setInlineWeightEditId(null);
+    setInlineWeightValue('');
+  };
+
   const removeItem = (id: string) => {
     setItems(items.filter(item => item.id !== id));
   };
@@ -520,6 +870,22 @@ export default function App() {
     setItems(items.map(item => 
       item.id === id ? { ...item, completed: !item.completed } : item
     ));
+  };
+
+  const toggleItemUnitType = (id: string) => {
+    setItems(prev => prev.map(item => {
+      if (item.id !== id) return item;
+      const nextUnitType: 'unit' | 'kg' = item.unitType === 'kg' ? 'unit' : 'kg';
+      const nextQuantity = nextUnitType === 'kg'
+        ? (item.quantity === 1 ? 0 : item.quantity)
+        : (item.quantity > 0 ? item.quantity : 1);
+      return {
+        ...item,
+        unitType: nextUnitType,
+        quantity: nextQuantity,
+        packageSize: nextUnitType === 'kg' ? 1 : (item.packageSize || 1),
+      };
+    }));
   };
 
   const addScannedItem = (scanned: ScannedProductInput) => {
@@ -550,12 +916,17 @@ export default function App() {
   const grandTotal = useMemo(() => {
     return items.reduce((sum, item) => {
       const multiplier = item.unitType === 'kg' ? 1 : (item.packageSize || 1);
-      return sum + (item.price * item.quantity * multiplier);
+      const qty = Math.max(0, item.quantity || 0);
+      return sum + (item.price * qty * multiplier);
     }, 0);
   }, [items]);
 
   const unpricedCount = useMemo(() => {
     return items.filter(item => !item.price || item.price <= 0).length;
+  }, [items]);
+
+  const unweightedKgWithPriceCount = useMemo(() => {
+    return items.filter(item => item.unitType === 'kg' && item.price > 0 && (!item.quantity || item.quantity <= 0)).length;
   }, [items]);
 
   const formatCurrency = (value: number) => {
@@ -567,12 +938,17 @@ export default function App() {
 
   const groupedItems = useMemo(() => {
     const groups: { [key: string]: ShoppingItem[] } = {};
-    
+    const pendingItems: ShoppingItem[] = [];
+
     CATEGORIES.forEach(cat => {
       groups[cat.id] = [];
     });
 
     items.forEach(item => {
+      if (pendingAiIds[item.id]) {
+        pendingItems.push(item);
+        return;
+      }
       const cat = item.category || 'outros';
       if (!groups[cat]) {
         groups[cat] = [];
@@ -580,19 +956,40 @@ export default function App() {
       groups[cat].push(item);
     });
 
-    return CATEGORIES.map(cat => ({
+    const sortByUnitAndName = (list: ShoppingItem[]) =>
+      list.slice().sort((a, b) => {
+        if (a.unitType !== b.unitType) {
+          return a.unitType === 'kg' ? -1 : 1;
+        }
+        return a.name.localeCompare(b.name, 'pt-BR', { sensitivity: 'base' });
+      });
+
+    const result = CATEGORIES.map(cat => ({
       ...cat,
-      items: groups[cat.id] || []
+      items: sortByUnitAndName(groups[cat.id] || [])
     })).filter(g => g.items.length > 0);
-  }, [items]);
+
+    if (pendingItems.length > 0) {
+      result.unshift({
+        id: 'pending-ai',
+        name: 'Organizando com IA...',
+        dotColor: 'bg-purple-500 animate-pulse',
+        items: pendingItems,
+      });
+    }
+
+    return result;
+  }, [items, pendingAiIds]);
 
   const chartData = useMemo(() => {
     const data: { name: string; value: number; color: string }[] = [];
     
     groupedItems.forEach(group => {
+      if (group.id === 'pending-ai') return;
       const categoryTotal = group.items.reduce((sum, item) => {
         const multiplier = item.unitType === 'kg' ? 1 : (item.packageSize || 1);
-        return sum + (item.price * item.quantity * multiplier);
+        const qty = Math.max(0, item.quantity || 0);
+        return sum + (item.price * qty * multiplier);
       }, 0);
       
       if (categoryTotal > 0) {
@@ -1028,6 +1425,7 @@ export default function App() {
           onClose={() => setShowBarcodeScanner(false)}
           categories={CATEGORIES}
           defaultCategory={newItemCategory}
+          autoCategorizeAI={autoCategorizeAI}
           onAddItem={addScannedItem}
         />
 
@@ -1206,18 +1604,34 @@ export default function App() {
 
             {/* Add Item Form */}
             <section className="bg-white rounded-3xl p-6 shadow-sm border border-neutral-100 mb-8">
-              <div className="flex flex-wrap items-center justify-between gap-3 mb-4 pb-4 border-b border-neutral-100">
+              <div className="flex flex-wrap items-center justify-between gap-2.5 mb-4 pb-4 border-b border-neutral-100">
                 <span className="text-xs font-extrabold uppercase tracking-wider text-neutral-500 flex items-center gap-1.5">
                   <Plus size={14} className="text-orange-500" /> Adicionar Produtos
                 </span>
-                <button
-                  type="button"
-                  onClick={() => setShowBarcodeScanner(true)}
-                  className="bg-orange-500 hover:bg-orange-600 active:scale-[0.98] text-white text-xs font-bold px-4 py-2.5 rounded-xl transition-all flex items-center gap-2 shadow-sm shadow-orange-200"
-                  id="btn-open-barcode-scanner"
-                >
-                  <ScanBarcode size={16} /> Ler Código de Barras
-                </button>
+                <div className="flex flex-wrap items-center gap-2">
+                  <button
+                    type="button"
+                    onClick={() => setAutoCategorizeAI(prev => !prev)}
+                    className={`text-xs font-bold px-3 py-2 rounded-xl transition-all flex items-center gap-1.5 border ${
+                      autoCategorizeAI
+                        ? 'bg-purple-50 text-purple-700 border-purple-200 hover:bg-purple-100'
+                        : 'bg-neutral-50 text-neutral-500 border-neutral-200 hover:bg-neutral-100'
+                    }`}
+                    id="btn-toggle-auto-ai"
+                    title="Quando ativado, a IA coloca cada produto digitado ou escaneado na categoria certa automaticamente"
+                  >
+                    <Sparkles size={14} className={autoCategorizeAI ? 'text-purple-600' : 'text-neutral-400'} />
+                    IA Automática: {autoCategorizeAI ? 'Ativa' : 'Manual'}
+                  </button>
+                  <button
+                    type="button"
+                    onClick={() => setShowBarcodeScanner(true)}
+                    className="bg-orange-500 hover:bg-orange-600 active:scale-[0.98] text-white text-xs font-bold px-4 py-2.5 rounded-xl transition-all flex items-center gap-2 shadow-sm shadow-orange-200"
+                    id="btn-open-barcode-scanner"
+                  >
+                    <ScanBarcode size={16} /> Ler Código de Barras
+                  </button>
+                </div>
               </div>
 
               {/* Entry Mode Tabs */}
@@ -1283,15 +1697,30 @@ export default function App() {
                         <label className="text-xs font-semibold uppercase tracking-wider text-neutral-400 flex items-center gap-1.5 ml-1">
                           <Tag size={12} /> Categoria
                         </label>
-                        <select
-                          value={newItemCategory}
-                          onChange={(e) => setNewItemCategory(e.target.value)}
-                          className="w-full px-3 py-3 bg-neutral-50 border border-neutral-200 rounded-xl focus:outline-none focus:ring-2 focus:ring-orange-500/20 focus:border-orange-500 transition-all text-neutral-700 font-medium cursor-pointer text-sm"
-                        >
-                          {CATEGORIES.map(cat => (
-                            <option key={cat.id} value={cat.id}>{cat.name}</option>
-                          ))}
-                        </select>
+                        {autoCategorizeAI && !isOffline ? (
+                          <div className="w-full px-3 py-3 bg-purple-50/70 border border-purple-200 rounded-xl text-purple-700 font-bold text-xs flex items-center justify-between gap-1.5">
+                            <span className="flex items-center gap-1.5 truncate">
+                              <Sparkles size={13} className="flex-shrink-0" /> Automática (IA)
+                            </span>
+                            <button
+                              type="button"
+                              onClick={() => setAutoCategorizeAI(false)}
+                              className="text-[10px] underline text-purple-600 hover:text-purple-900 flex-shrink-0"
+                            >
+                              Manual
+                            </button>
+                          </div>
+                        ) : (
+                          <select
+                            value={newItemCategory}
+                            onChange={(e) => setNewItemCategory(e.target.value)}
+                            className="w-full px-3 py-3 bg-neutral-50 border border-neutral-200 rounded-xl focus:outline-none focus:ring-2 focus:ring-orange-500/20 focus:border-orange-500 transition-all text-neutral-700 font-medium cursor-pointer text-sm"
+                          >
+                            {CATEGORIES.map(cat => (
+                              <option key={cat.id} value={cat.id}>{cat.name}</option>
+                            ))}
+                          </select>
+                        )}
                       </div>
                       <div className="space-y-1.5">
                         <label className="text-xs font-semibold uppercase tracking-wider text-neutral-400 flex items-center gap-1.5 ml-1">
@@ -1301,18 +1730,41 @@ export default function App() {
                           <input
                             type="number"
                             step={newItemUnitType === 'kg' ? '0.001' : '1'}
-                            min={newItemUnitType === 'kg' ? '0.001' : '1'}
+                            min={newItemUnitType === 'kg' ? '0' : '1'}
+                            placeholder={newItemUnitType === 'kg' ? '0,000' : '1'}
                             value={newItemQuantity}
-                            onChange={(e) => setNewItemQuantity(e.target.value)}
+                            onChange={(e) => {
+                              setNewItemQuantity(e.target.value);
+                              setUserEditedQuantity(true);
+                            }}
                             className="w-full px-3 py-3 bg-neutral-50 border border-neutral-200 rounded-xl focus:outline-none focus:ring-2 focus:ring-orange-500/20 focus:border-orange-500 transition-all text-sm font-medium"
                           />
                           <button
                             type="button"
-                            onClick={() => setNewItemUnitType(prev => prev === 'unit' ? 'kg' : 'unit')}
-                            className="px-2.5 bg-neutral-100 hover:bg-neutral-200 text-neutral-600 rounded-xl text-xs font-bold transition-all flex-shrink-0"
-                            title="Alternar entre Unidade e Kg"
+                            onClick={() => {
+                              const nextType = newItemUnitType === 'unit' ? 'kg' : 'unit';
+                              setNewItemUnitType(nextType);
+                              setUserPickedUnitType(true);
+                              if (!userEditedQuantity) {
+                                setNewItemQuantity(nextType === 'kg' ? '' : '1');
+                              }
+                            }}
+                            className={`px-2.5 rounded-xl text-xs font-bold transition-all flex-shrink-0 ${
+                              autoCategorizeAI && !userPickedUnitType && !isOffline
+                                ? 'bg-purple-50 hover:bg-purple-100 text-purple-700 border border-purple-200'
+                                : 'bg-neutral-100 hover:bg-neutral-200 text-neutral-600'
+                            }`}
+                            title={
+                              autoCategorizeAI && !userPickedUnitType && !isOffline
+                                ? 'Medida automática pela IA (clique para fixar un/kg)'
+                                : 'Alternar entre Unidade e Kg'
+                            }
                           >
-                            {newItemUnitType === 'unit' ? 'un' : 'kg'}
+                            {autoCategorizeAI && !userPickedUnitType && !isOffline
+                              ? 'IA'
+                              : newItemUnitType === 'unit'
+                                ? 'un'
+                                : 'kg'}
                           </button>
                         </div>
                       </div>
@@ -1356,17 +1808,32 @@ export default function App() {
                   <div className="grid grid-cols-1 sm:grid-cols-2 gap-3 items-end">
                     <div className="space-y-1.5">
                       <label className="text-xs font-semibold uppercase tracking-wider text-neutral-400 flex items-center gap-1.5 ml-1">
-                        <Tag size={12} /> Categoria Padrão
+                        <Tag size={12} /> Categoria
                       </label>
-                      <select
-                        value={newItemCategory}
-                        onChange={(e) => setNewItemCategory(e.target.value)}
-                        className="w-full px-4 py-3 bg-neutral-50 border border-neutral-200 rounded-xl focus:outline-none focus:ring-2 focus:ring-orange-500/20 focus:border-orange-500 transition-all text-neutral-700 font-medium cursor-pointer text-sm"
-                      >
-                        {CATEGORIES.map(cat => (
-                          <option key={cat.id} value={cat.id}>{cat.name}</option>
-                        ))}
-                      </select>
+                      {autoCategorizeAI && !isOffline ? (
+                        <div className="w-full px-4 py-3 bg-purple-50/70 border border-purple-200 rounded-xl text-purple-700 font-bold text-xs flex items-center justify-between gap-2">
+                          <span className="flex items-center gap-1.5">
+                            <Sparkles size={14} /> A IA separa cada item na categoria certa
+                          </span>
+                          <button
+                            type="button"
+                            onClick={() => setAutoCategorizeAI(false)}
+                            className="text-[11px] underline text-purple-600 hover:text-purple-900 flex-shrink-0"
+                          >
+                            Manual
+                          </button>
+                        </div>
+                      ) : (
+                        <select
+                          value={newItemCategory}
+                          onChange={(e) => setNewItemCategory(e.target.value)}
+                          className="w-full px-4 py-3 bg-neutral-50 border border-neutral-200 rounded-xl focus:outline-none focus:ring-2 focus:ring-orange-500/20 focus:border-orange-500 transition-all text-neutral-700 font-medium cursor-pointer text-sm"
+                        >
+                          {CATEGORIES.map(cat => (
+                            <option key={cat.id} value={cat.id}>{cat.name}</option>
+                          ))}
+                        </select>
+                      )}
                     </div>
                     <button
                       type="submit"
@@ -1413,15 +1880,30 @@ export default function App() {
                         <label className="text-xs font-semibold uppercase tracking-wider text-neutral-400 flex items-center gap-1.5 ml-1">
                           <Tag size={12} /> Categoria
                         </label>
-                        <select
-                          value={newItemCategory}
-                          onChange={(e) => setNewItemCategory(e.target.value)}
-                          className="w-full px-4 py-3 bg-neutral-50 border border-neutral-200 rounded-xl focus:outline-none focus:ring-2 focus:ring-orange-500/20 focus:border-orange-500 transition-all text-neutral-700 font-medium cursor-pointer"
-                        >
-                          {CATEGORIES.map(cat => (
-                            <option key={cat.id} value={cat.id}>{cat.name}</option>
-                          ))}
-                        </select>
+                        {autoCategorizeAI && !isOffline ? (
+                          <div className="w-full px-3.5 py-3 bg-purple-50/70 border border-purple-200 rounded-xl text-purple-700 font-bold text-xs flex items-center justify-between gap-1.5">
+                            <span className="flex items-center gap-1.5 truncate">
+                              <Sparkles size={13} className="flex-shrink-0" /> Automática (IA)
+                            </span>
+                            <button
+                              type="button"
+                              onClick={() => setAutoCategorizeAI(false)}
+                              className="text-[10px] underline text-purple-600 hover:text-purple-900 flex-shrink-0"
+                            >
+                              Manual
+                            </button>
+                          </div>
+                        ) : (
+                          <select
+                            value={newItemCategory}
+                            onChange={(e) => setNewItemCategory(e.target.value)}
+                            className="w-full px-4 py-3 bg-neutral-50 border border-neutral-200 rounded-xl focus:outline-none focus:ring-2 focus:ring-orange-500/20 focus:border-orange-500 transition-all text-neutral-700 font-medium cursor-pointer"
+                          >
+                            {CATEGORIES.map(cat => (
+                              <option key={cat.id} value={cat.id}>{cat.name}</option>
+                            ))}
+                          </select>
+                        )}
                       </div>
                     </div>
                   </div>
@@ -1430,7 +1912,13 @@ export default function App() {
                   <div className="flex bg-neutral-100 p-1 rounded-xl gap-1">
                     <button
                       type="button"
-                      onClick={() => setNewItemUnitType('unit')}
+                      onClick={() => {
+                        setNewItemUnitType('unit');
+                        setUserPickedUnitType(true);
+                        if (!userEditedQuantity || !newItemQuantity) {
+                          setNewItemQuantity('1');
+                        }
+                      }}
                       className={`flex-1 py-2 rounded-lg text-xs font-bold transition-all ${
                         newItemUnitType === 'unit' 
                           ? 'bg-white text-neutral-900 shadow-sm' 
@@ -1441,7 +1929,13 @@ export default function App() {
                     </button>
                     <button
                       type="button"
-                      onClick={() => setNewItemUnitType('kg')}
+                      onClick={() => {
+                        setNewItemUnitType('kg');
+                        setUserPickedUnitType(true);
+                        if (!userEditedQuantity) {
+                          setNewItemQuantity('');
+                        }
+                      }}
                       className={`flex-1 py-2 rounded-lg text-xs font-bold transition-all ${
                         newItemUnitType === 'kg' 
                           ? 'bg-white text-neutral-900 shadow-sm' 
@@ -1489,7 +1983,10 @@ export default function App() {
                             type="number"
                             min="1"
                             value={newItemQuantity}
-                            onChange={(e) => setNewItemQuantity(e.target.value)}
+                            onChange={(e) => {
+                              setNewItemQuantity(e.target.value);
+                              setUserEditedQuantity(true);
+                            }}
                             className="w-full px-4 py-3 bg-neutral-50 border border-neutral-200 rounded-xl focus:outline-none focus:ring-2 focus:ring-orange-500/20 focus:border-orange-500 transition-all"
                           />
                         </div>
@@ -1497,15 +1994,18 @@ export default function App() {
                     ) : (
                       <div className="sm:col-span-2 space-y-1.5">
                         <label className="text-xs font-semibold uppercase tracking-wider text-neutral-400 flex items-center gap-1.5 ml-1">
-                          <TrendingDown size={12} /> Peso Total (kg)
+                          <TrendingDown size={12} /> Peso Total (kg) — opcional
                         </label>
                         <input
                           type="number"
                           step="0.001"
-                          min="0.001"
-                          placeholder="Ex: 0.500"
+                          min="0"
+                          placeholder="Ex: 0.500 (só soma ao total após informar o kg)"
                           value={newItemQuantity}
-                          onChange={(e) => setNewItemQuantity(e.target.value)}
+                          onChange={(e) => {
+                            setNewItemQuantity(e.target.value);
+                            setUserEditedQuantity(true);
+                          }}
                           className="w-full px-4 py-3 bg-neutral-50 border border-neutral-200 rounded-xl focus:outline-none focus:ring-2 focus:ring-orange-500/20 focus:border-orange-500 transition-all"
                         />
                       </div>
@@ -1522,6 +2022,27 @@ export default function App() {
               )}
             </section>
 
+            {/* AI Error Alert */}
+            {aiError && (
+              <div
+                className="mb-6 bg-red-50 border border-red-200 text-red-700 rounded-2xl px-4 py-3 flex items-center justify-between gap-3 text-xs font-semibold shadow-xs"
+                id="ai-error-banner"
+              >
+                <div className="flex items-center gap-2">
+                  <AlertTriangle size={16} className="text-red-500 flex-shrink-0" />
+                  <span>{aiError}</span>
+                </div>
+                <button
+                  type="button"
+                  onClick={() => setAiError(null)}
+                  className="p-1 text-red-400 hover:text-red-700 rounded-lg"
+                  aria-label="Fechar aviso"
+                >
+                  <X size={15} />
+                </button>
+              </div>
+            )}
+
             {/* List Actions */}
             {items.length > 0 && (
               <div className="space-y-3 mb-6">
@@ -1529,7 +2050,22 @@ export default function App() {
                   <h2 className="font-bold text-neutral-700 flex items-center gap-2 text-sm">
                     Seus Itens <span className="bg-neutral-200/80 text-neutral-700 px-2 py-0.5 rounded-full text-xs">{items.length}</span>
                   </h2>
-                  <div className="flex items-center gap-2">
+                  <div className="flex flex-wrap items-center gap-2">
+                    <button
+                      type="button"
+                      onClick={organizeListWithAI}
+                      disabled={isOrganizingList}
+                      className="text-xs font-bold px-3 py-1.5 rounded-xl transition-all flex items-center gap-1.5 border bg-purple-50 text-purple-700 border-purple-200 hover:bg-purple-100 disabled:opacity-60"
+                      id="btn-organize-ai"
+                      title="Organizar todos os itens da lista nas categorias certas usando IA"
+                    >
+                      {isOrganizingList ? (
+                        <Loader2 size={13} className="animate-spin" />
+                      ) : (
+                        <Sparkles size={13} />
+                      )}
+                      {isOrganizingList ? 'Organizando...' : 'Organizar com IA'}
+                    </button>
                     <button
                       type="button"
                       onClick={() => setFillPricesMode(prev => !prev)}
@@ -1561,7 +2097,7 @@ export default function App() {
                 {fillPricesMode && (
                   <div className="bg-orange-50 border border-orange-200 rounded-2xl px-4 py-3 flex items-center justify-between gap-3 text-xs text-orange-800">
                     <span className="font-semibold">
-                      Digite o valor unitário (ou por kg) direto em cada produto abaixo. O total atualiza na hora.
+                      Digite o valor unitário ou por kg abaixo. Itens por kg só entram no total após informar o peso.
                     </span>
                     <button
                       type="button"
@@ -1580,7 +2116,8 @@ export default function App() {
               {groupedItems.map((group) => {
                 const categoryTotal = group.items.reduce((sum, item) => {
                   const multiplier = item.unitType === 'kg' ? 1 : (item.packageSize || 1);
-                  return sum + (item.price * item.quantity * multiplier);
+                  const qty = Math.max(0, item.quantity || 0);
+                  return sum + (item.price * qty * multiplier);
                 }, 0);
 
                 return (
@@ -1737,11 +2274,12 @@ export default function App() {
                                       </>
                                     ) : (
                                       <div className="sm:col-span-2 space-y-1">
-                                        <label className="text-[10px] font-bold text-neutral-400 uppercase tracking-wider">Peso Total (kg)</label>
+                                        <label className="text-[10px] font-bold text-neutral-400 uppercase tracking-wider">Peso Total (kg) — opcional</label>
                                         <input 
                                           type="number"
                                           step="0.001"
-                                          min="0.001"
+                                          min="0"
+                                          placeholder="Ex: 0.500"
                                           value={editItemQuantity}
                                           onChange={(e) => setEditItemQuantity(e.target.value)}
                                           className="w-full px-3 py-2 bg-white border border-neutral-200 rounded-xl focus:ring-1 focus:ring-orange-500 text-sm font-semibold text-neutral-850 focus:outline-none"
@@ -1799,14 +2337,90 @@ export default function App() {
                                           <ScanBarcode size={10} /> {item.barcode}
                                         </span>
                                       )}
+                                      {categorizingIds[item.id] && (
+                                        <span className="text-[10px] font-bold text-purple-600 bg-purple-50 border border-purple-100 px-1.5 py-0.5 rounded-md inline-flex items-center gap-1">
+                                          <Loader2 size={10} className="animate-spin" /> IA...
+                                        </span>
+                                      )}
                                     </div>
-                                    <div className="flex flex-wrap items-center gap-x-2 gap-y-0.5 text-xs text-neutral-400 mt-0.5">
-                                      <span className="font-semibold text-neutral-500">
-                                        {item.unitType === 'kg' 
-                                          ? `${item.quantity.toString().replace('.', ',')} kg`
-                                          : `${item.quantity} ${item.quantity > 1 ? 'pacotes' : 'pacote'}`
-                                        }
-                                      </span>
+                                    <div className="flex flex-wrap items-center gap-x-2 gap-y-1 text-xs text-neutral-400 mt-0.5">
+                                      <button
+                                        type="button"
+                                        onClick={() => toggleItemUnitType(item.id)}
+                                        className={`text-[10px] font-extrabold px-1.5 py-0.5 rounded-md border transition-all ${
+                                          item.unitType === 'kg'
+                                            ? 'bg-emerald-50 text-emerald-700 border-emerald-200 hover:bg-emerald-100'
+                                            : 'bg-sky-50 text-sky-700 border-sky-200 hover:bg-sky-100'
+                                        }`}
+                                        title="Clique para alternar entre KG e UN"
+                                      >
+                                        {item.unitType === 'kg' ? 'KG' : 'UN'}
+                                      </button>
+                                      {item.unitType === 'kg' ? (
+                                        inlineWeightEditId === item.id ? (
+                                          <form
+                                            onSubmit={(e) => {
+                                              e.preventDefault();
+                                              commitInlineWeightEdit(item.id);
+                                            }}
+                                            className="inline-flex items-center gap-1"
+                                          >
+                                            <div className="inline-flex items-center gap-1 bg-emerald-50 border border-emerald-300 rounded-lg px-1.5 py-0.5">
+                                              <input
+                                                type="text"
+                                                inputMode="decimal"
+                                                autoFocus
+                                                placeholder="0,500"
+                                                value={inlineWeightValue}
+                                                onChange={(e) => setInlineWeightValue(e.target.value)}
+                                                onKeyDown={(e) => {
+                                                  if (e.key === 'Escape') cancelInlineWeightEdit();
+                                                }}
+                                                className="w-14 bg-transparent text-right text-xs font-bold text-emerald-900 focus:outline-none"
+                                                id={`input-inline-weight-${item.id}`}
+                                              />
+                                              <span className="text-[10px] font-bold text-emerald-600">kg</span>
+                                            </div>
+                                            <button
+                                              type="submit"
+                                              className="p-1 bg-emerald-600 text-white rounded-md hover:bg-emerald-700 transition-all"
+                                              title="Salvar peso"
+                                              id={`btn-save-inline-weight-${item.id}`}
+                                            >
+                                              <Check size={12} />
+                                            </button>
+                                            <button
+                                              type="button"
+                                              onClick={cancelInlineWeightEdit}
+                                              className="p-1 text-neutral-400 hover:text-neutral-600 rounded-md transition-all"
+                                              title="Cancelar"
+                                            >
+                                              <X size={12} />
+                                            </button>
+                                          </form>
+                                        ) : (
+                                          <button
+                                            type="button"
+                                            onClick={() => startInlineWeightEdit(item)}
+                                            className={`font-semibold transition-colors ${
+                                              item.quantity > 0
+                                                ? 'text-neutral-600 hover:text-emerald-700 underline decoration-dotted underline-offset-2'
+                                                : 'text-emerald-700 bg-emerald-50 px-1.5 py-0.5 rounded-md border border-emerald-200 hover:bg-emerald-100'
+                                            }`}
+                                            title="Clique para informar ou alterar o peso em kg"
+                                          >
+                                            {item.quantity > 0
+                                              ? `${item.quantity.toString().replace('.', ',')} kg`
+                                              : 'Definir kg'}
+                                          </button>
+                                        )
+                                      ) : (
+                                        <span className="font-semibold text-neutral-500">
+                                          {item.packageSize > 1
+                                            ? `${item.quantity} ${item.quantity > 1 ? 'pacotes' : 'pacote'}`
+                                            : `${item.quantity} un.`}
+                                        </span>
+                                      )}
                                       {item.unitType === 'unit' && item.packageSize > 1 && (
                                         <>
                                           <span>•</span>
@@ -1815,7 +2429,14 @@ export default function App() {
                                       )}
                                       <span>•</span>
                                       {item.price > 0 ? (
-                                        <span>{formatCurrency(item.price)}/{item.unitType === 'kg' ? 'kg' : 'un.'}</span>
+                                        <button
+                                          type="button"
+                                          onClick={() => startInlinePriceEdit(item)}
+                                          className="hover:text-orange-600 transition-colors font-medium"
+                                          title="Clique para alterar o valor"
+                                        >
+                                          {formatCurrency(item.price)}/{item.unitType === 'kg' ? 'kg' : 'un.'}
+                                        </button>
                                       ) : (
                                         <span className="text-amber-600 font-semibold">Sem valor</span>
                                       )}
@@ -1824,12 +2445,22 @@ export default function App() {
 
                                   <div className="text-right flex-shrink-0">
                                     {fillPricesMode ? (
-                                      <QuickPriceInput
-                                        price={item.price}
-                                        itemName={item.name}
-                                        id={`input-fill-price-${item.id}`}
-                                        onChangePrice={(val) => updateItemPrice(item.id, val)}
-                                      />
+                                      <div className="flex flex-col sm:flex-row items-end sm:items-center gap-1.5">
+                                        {item.unitType === 'kg' && (
+                                          <QuickWeightInput
+                                            quantity={item.quantity}
+                                            itemName={item.name}
+                                            id={`input-fill-weight-${item.id}`}
+                                            onChangeWeight={(val) => updateItemWeight(item.id, val)}
+                                          />
+                                        )}
+                                        <QuickPriceInput
+                                          price={item.price}
+                                          itemName={item.name}
+                                          id={`input-fill-price-${item.id}`}
+                                          onChangePrice={(val) => updateItemPrice(item.id, val)}
+                                        />
+                                      </div>
                                     ) : inlinePriceEditId === item.id ? (
                                       <form
                                         onSubmit={(e) => {
@@ -1872,21 +2503,33 @@ export default function App() {
                                         </button>
                                       </form>
                                     ) : item.price > 0 ? (
-                                      <button
-                                        type="button"
-                                        onClick={() => startInlinePriceEdit(item)}
-                                        className="text-right group/price hover:bg-orange-50/70 px-2 py-1 -my-1 rounded-xl transition-all"
-                                        title="Clique para alterar o valor"
-                                      >
-                                        <div className={`font-bold text-sm sm:text-base ${item.completed ? 'text-neutral-400 line-through font-medium' : 'text-neutral-900 group-hover/price:text-orange-600'}`}>
-                                          {formatCurrency(item.price * item.quantity * (item.unitType === 'kg' ? 1 : (item.packageSize || 1)))}
-                                        </div>
-                                        {item.unitType === 'unit' && item.packageSize > 1 && (
-                                          <div className="text-[10px] text-neutral-400 font-medium">
-                                            {formatCurrency(item.price * item.packageSize)}/pacote
+                                      item.unitType === 'kg' && item.quantity <= 0 ? (
+                                        <button
+                                          type="button"
+                                          onClick={() => startInlineWeightEdit(item)}
+                                          className="px-2.5 py-1.5 bg-emerald-50 hover:bg-emerald-100 text-emerald-700 border border-emerald-200 rounded-xl text-xs font-bold transition-all flex items-center gap-1"
+                                          title="Informe o peso em kg para contabilizar no total"
+                                          id={`btn-add-inline-weight-${item.id}`}
+                                        >
+                                          <Plus size={12} /> Peso (kg)
+                                        </button>
+                                      ) : (
+                                        <button
+                                          type="button"
+                                          onClick={() => startInlinePriceEdit(item)}
+                                          className="text-right group/price hover:bg-orange-50/70 px-2 py-1 -my-1 rounded-xl transition-all"
+                                          title="Clique para alterar o valor"
+                                        >
+                                          <div className={`font-bold text-sm sm:text-base ${item.completed ? 'text-neutral-400 line-through font-medium' : 'text-neutral-900 group-hover/price:text-orange-600'}`}>
+                                            {formatCurrency(item.price * item.quantity * (item.unitType === 'kg' ? 1 : (item.packageSize || 1)))}
                                           </div>
-                                        )}
-                                      </button>
+                                          {item.unitType === 'unit' && item.packageSize > 1 && (
+                                            <div className="text-[10px] text-neutral-400 font-medium">
+                                              {formatCurrency(item.price * item.packageSize)}/pacote
+                                            </div>
+                                          )}
+                                        </button>
+                                      )
                                     ) : (
                                       <button
                                         type="button"
@@ -2202,15 +2845,20 @@ export default function App() {
                   {unpricedCount} {unpricedCount === 1 ? 'produto ainda sem valor' : 'produtos ainda sem valor'}
                 </p>
               )}
+              {unweightedKgWithPriceCount > 0 && (
+                <p className="text-emerald-400 text-xs font-semibold mt-1">
+                  {unweightedKgWithPriceCount} {unweightedKgWithPriceCount === 1 ? 'item em kg aguardando peso' : 'itens em kg aguardando peso'}
+                </p>
+              )}
             </div>
-            {unpricedCount > 0 ? (
+            {unpricedCount > 0 || unweightedKgWithPriceCount > 0 ? (
               <button
                 type="button"
                 onClick={() => setFillPricesMode(prev => !prev)}
                 className="bg-orange-500 hover:bg-orange-600 text-white px-4 py-3 rounded-2xl text-xs font-bold transition-all flex items-center gap-1.5 shadow-lg"
               >
                 <DollarSign size={16} />
-                {fillPricesMode ? 'Concluir' : 'Colocar Valores'}
+                {fillPricesMode ? 'Concluir' : unpricedCount > 0 ? 'Colocar Valores' : 'Informar Pesos'}
               </button>
             ) : (
               <div className="bg-white/10 p-3 rounded-2xl">

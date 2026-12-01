@@ -1,5 +1,6 @@
 {
   "name": "Lista de Compras Inteligente",
   "description": "Gerencie sua lista de compras com facilidade, cálculo automático e fotos dos produtos.",
-  "requestFramePermissions": ["camera"]
+  "requestFramePermissions": ["camera"],
+  "majorCapabilities": ["MAJOR_CAPABILITY_SERVER_SIDE_GEMINI_API"]
 }

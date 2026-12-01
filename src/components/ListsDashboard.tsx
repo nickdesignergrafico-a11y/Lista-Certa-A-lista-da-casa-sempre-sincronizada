@@ -102,7 +102,8 @@ export const ListsDashboard: React.FC<ListsDashboardProps> = ({
       let thisListTotal = 0;
       list.items.forEach(item => {
         const multiplier = item.unitType === 'kg' ? 1 : (item.packageSize || 1);
-        thisListTotal += (item.price * item.quantity * multiplier);
+        const qty = Math.max(0, item.quantity || 0);
+        thisListTotal += (item.price * qty * multiplier);
       });
       totalValue += thisListTotal;
       if (list.budget && list.budget > 0) {
@@ -227,7 +228,8 @@ export const ListsDashboard: React.FC<ListsDashboardProps> = ({
             // Calculate total for this specific list
             const listTotal = list.items.reduce((sum, item) => {
               const multiplier = item.unitType === 'kg' ? 1 : (item.packageSize || 1);
-              return sum + (item.price * item.quantity * multiplier);
+              const qty = Math.max(0, item.quantity || 0);
+              return sum + (item.price * qty * multiplier);
             }, 0);
 
             // Progress percentage

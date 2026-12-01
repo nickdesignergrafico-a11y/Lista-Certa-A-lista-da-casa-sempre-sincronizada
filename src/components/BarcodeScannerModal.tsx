@@ -24,6 +24,7 @@ import {
   AlertCircle,
   Sparkles,
 } from 'lucide-react';
+import { categorizeProductsWithAI } from '../utils/aiCategorize';
 
 export interface ScannedProductInput {
   name: string;
@@ -58,6 +59,7 @@ interface BarcodeScannerModalProps {
   onClose: () => void;
   categories: CategoryOption[];
   defaultCategory: string;
+  autoCategorizeAI?: boolean;
   onAddItem: (item: ScannedProductInput) => void;
 }
 
@@ -103,11 +105,23 @@ const playScanBeep = () => {
   }
 };
 
-const inferCategory = (tags: string[] = [], name = '', fallback = 'mercearia'): string => {
-  const haystack = `${tags.join(' ')} ${name}`.toLowerCase();
+const UMBRELLA_OFF_TAGS = new Set([
+  'en:plant-based-foods-and-beverages',
+  'en:plant-based-foods',
+  'en:foods-and-beverages',
+  'en:foods',
+  'en:groceries',
+]);
 
-  if (/(beverage|drink|bebida|refrigerante|suco|juice|water|agua|água|cerveja|beer|wine|vinho|cafe|café|coffee|tea|cha|chá|energetico|energético|soda|leite|milk)/.test(haystack)) {
-    return 'bebidas';
+const inferCategory = (tags: string[] = [], name = '', fallback = 'mercearia'): string => {
+  const filteredTags = tags.filter((t) => !UMBRELLA_OFF_TAGS.has(t.toLowerCase()));
+  const haystack = `${filteredTags.join(' ')} ${name}`.toLowerCase();
+
+  if (/(hygiene|higiene|cosmetic|shampoo|xampu|conditioner|condicionador|toothpaste|pasta de dente|creme dental|sabonete|soap|deodorant|desodorante|fralda|absorvente|papel higienico|papel higiênico)/.test(haystack)) {
+    return 'higiene';
+  }
+  if (/(clean|limpeza|detergent|detergente|sabao|sabão|laundry|amaciante|desinfetante|disinfectant|agua sanitaria|água sanitária|esponja|alvejante|multiuso)/.test(haystack)) {
+    return 'limpeza';
   }
   if (/(meat|carne|poultry|frango|beef|bovino|pork|suino|suíno|fish|peixe|seafood|sausage|linguiça|linguica|salsicha|ham|presunto|bacon|frios|charcuterie)/.test(haystack)) {
     return 'carnes';
@@ -115,13 +129,13 @@ const inferCategory = (tags: string[] = [], name = '', fallback = 'mercearia'): 
   if (/(fruit|fruta|vegetable|verdura|legume|hortifruti|produce|salad|alface|tomate|banana|maca|maçã|batata|cebola)/.test(haystack)) {
     return 'hortifruti';
   }
-  if (/(clean|limpeza|detergent|detergente|sabao|sabão|laundry|amaciante|desinfetante|disinfectant|agua sanitaria|água sanitária|esponja|alvejante)/.test(haystack)) {
-    return 'limpeza';
+  if (/(oleo|óleo|azeite|cooking-oil|vegetable-oil|soybean-oil|olive-oil|arroz|rice|feijao|feijão|bean|macarrao|macarrão|pasta|bread|pao|pão|chocolate|cereal|flour|farinha|sugar|acucar|açúcar|molho|sauce|biscoito|bolacha)/.test(haystack)) {
+    return 'mercearia';
   }
-  if (/(hygiene|higiene|cosmetic|shampoo|xampu|conditioner|condicionador|toothpaste|pasta de dente|creme dental|sabonete|soap|deodorant|desodorante|fralda|absorvente|papel higienico|papel higiênico)/.test(haystack)) {
-    return 'higiene';
+  if (/(\bbebida\b|\bbebidas\b|\brefrigerante\b|\brefrigerantes\b|\bsuco\b|\bsucos\b|\bjuice\b|\bwater\b|\bagua\b|\bágua\b|\bcerveja\b|\bbeer\b|\bwine\b|\bvinho\b|\benergetico\b|\benergético\b|\bsoda\b|\bsodas\b|\bsoft-drinks\b|\bleite\b|\bmilk\b|\bbeverages\b|\bdrinks\b)/.test(haystack)) {
+    return 'bebidas';
   }
-  if (/(food|alimento|grocery|mercearia|snack|biscoito|bolacha|arroz|rice|feijao|feijão|bean|macarrao|macarrão|pasta|bread|pao|pão|chocolate|cereal|flour|farinha|oil|azeite|oleo|óleo|sugar|acucar|açúcar|molho|sauce)/.test(haystack)) {
+  if (/(food|alimento|grocery|mercearia|snack|cafe|café|coffee|tea|cha|chá)/.test(haystack)) {
     return 'mercearia';
   }
 
@@ -134,6 +148,7 @@ interface LookupResult {
   name: string;
   brand: string;
   category: string;
+  rawTags?: string[];
   imageUrl?: string;
   lastPrice?: number;
   unitType?: 'unit' | 'kg';
@@ -203,6 +218,7 @@ const lookupBarcodeProduct = async (code: string, defaultCategory: string): Prom
             name: displayName || rawBrand,
             brand: rawBrand,
             category: inferredCategory,
+            rawTags: Array.isArray(p.categories_tags) ? p.categories_tags.slice(0, 8) : undefined,
             imageUrl: p.image_front_small_url || p.image_url,
           };
         }
@@ -226,6 +242,7 @@ export const BarcodeScannerModal: React.FC<BarcodeScannerModalProps> = ({
   onClose,
   categories,
   defaultCategory,
+  autoCategorizeAI = true,
   onAddItem,
 }) => {
   const [step, setStep] = useState<'scan' | 'loading' | 'review'>('scan');
@@ -249,6 +266,12 @@ export const BarcodeScannerModal: React.FC<BarcodeScannerModalProps> = ({
   const [itemPackageSize, setItemPackageSize] = useState('1');
   const [itemUnitType, setItemUnitType] = useState<'unit' | 'kg'>('unit');
   const [itemCategory, setItemCategory] = useState(defaultCategory || 'mercearia');
+  const [userPickedCategory, setUserPickedCategory] = useState(false);
+  const [userPickedUnitType, setUserPickedUnitType] = useState(false);
+  const [userEditedQuantity, setUserEditedQuantity] = useState(false);
+  const [aiCategorized, setAiCategorized] = useState(false);
+  const [aiError, setAiError] = useState<string | null>(null);
+  const [isClassifying, setIsClassifying] = useState(false);
 
   const videoRef = useRef<HTMLVideoElement | null>(null);
   const controlsRef = useRef<IScannerControls | null>(null);
@@ -295,21 +318,56 @@ export const BarcodeScannerModal: React.FC<BarcodeScannerModalProps> = ({
     stopCamera();
     setScannedCode(code);
     setStep('loading');
+    setAiCategorized(false);
+    setAiError(null);
+    setUserPickedCategory(false);
+    setUserPickedUnitType(false);
+    setUserEditedQuantity(false);
 
     const result = await lookupBarcodeProduct(code, defaultCategory || 'mercearia');
+
+    let resolvedCategory = result.category || defaultCategory || 'mercearia';
+    let resolvedUnitType: 'unit' | 'kg' = result.unitType || 'unit';
+    let classifiedByAI = false;
+
+    if (autoCategorizeAI && result.found && result.name && navigator.onLine) {
+      try {
+        const meaningfulTags = result.rawTags?.filter(
+          (t) => !UMBRELLA_OFF_TAGS.has(t.toLowerCase())
+        );
+        const aiRes = await categorizeProductsWithAI([
+          {
+            name: result.name,
+            brand: result.brand || undefined,
+            barcode: code,
+            rawCategory: meaningfulTags && meaningfulTags.length > 0 ? meaningfulTags.join(', ') : undefined,
+          },
+        ]);
+        if (aiRes[0]?.category) {
+          resolvedCategory = aiRes[0].category;
+          if (result.source !== 'local') {
+            resolvedUnitType = aiRes[0].unitType;
+          }
+          classifiedByAI = true;
+        }
+      } catch (err) {
+        setAiError(err instanceof Error ? err.message : 'Erro ao organizar categoria com IA.');
+      }
+    }
 
     setLookupSource(result.source);
     setProductImage(result.imageUrl);
     setItemName(result.name);
     setItemBrand(result.brand);
-    setItemCategory(result.category || defaultCategory || 'mercearia');
+    setItemCategory(resolvedCategory);
+    setAiCategorized(classifiedByAI);
     setItemPrice(result.lastPrice && result.lastPrice > 0 ? result.lastPrice.toString() : '');
-    setItemUnitType(result.unitType || 'unit');
+    setItemUnitType(resolvedUnitType);
     setItemPackageSize((result.packageSize || 1).toString());
-    setItemQuantity('1');
+    setItemQuantity(resolvedUnitType === 'kg' ? '' : '1');
     setStep('review');
     processingCodeRef.current = false;
-  }, [defaultCategory, stopCamera]);
+  }, [autoCategorizeAI, defaultCategory, stopCamera]);
 
   const startCamera = useCallback(async (deviceId?: string) => {
     if (!isOpen || step !== 'scan') return;
@@ -402,6 +460,11 @@ export const BarcodeScannerModal: React.FC<BarcodeScannerModalProps> = ({
       setManualCode('');
       setCameraError(null);
       setToastMessage(null);
+      setAiError(null);
+      setAiCategorized(false);
+      setUserPickedCategory(false);
+      setUserPickedUnitType(false);
+      setUserEditedQuantity(false);
     } else {
       stopCamera();
     }
@@ -469,11 +532,75 @@ export const BarcodeScannerModal: React.FC<BarcodeScannerModalProps> = ({
     handleBarcodeDetected(cleaned);
   };
 
-  const commitItem = (scanAnother: boolean) => {
-    if (!itemName.trim()) return;
+  const handleClassifyCurrentName = async () => {
+    if (!itemName.trim() || isClassifying) return;
+    setIsClassifying(true);
+    setAiError(null);
+    try {
+      const aiRes = await categorizeProductsWithAI([
+        {
+          name: itemName.trim(),
+          brand: itemBrand.trim() || undefined,
+          barcode: scannedCode || undefined,
+        },
+      ]);
+      if (aiRes[0]?.category) {
+        setItemCategory(aiRes[0].category);
+        if (!userPickedUnitType) {
+          setItemUnitType(aiRes[0].unitType);
+          if (!userEditedQuantity) {
+            setItemQuantity(aiRes[0].unitType === 'kg' ? '' : '1');
+          }
+        }
+        setAiCategorized(true);
+        setUserPickedCategory(false);
+      }
+    } catch (err) {
+      setAiError(err instanceof Error ? err.message : 'Erro ao organizar categoria com IA.');
+    } finally {
+      setIsClassifying(false);
+    }
+  };
 
-    const price = parseFloat(itemPrice) || 0;
-    const quantity = parseFloat(itemQuantity) || 1;
+  const commitItem = async (scanAnother: boolean) => {
+    if (!itemName.trim() || isClassifying) return;
+
+    let finalCategory = itemCategory;
+    let finalUnitType: 'unit' | 'kg' = itemUnitType;
+
+    if (autoCategorizeAI && !aiCategorized && !userPickedCategory && navigator.onLine) {
+      setIsClassifying(true);
+      setAiError(null);
+      try {
+        const aiRes = await categorizeProductsWithAI([
+          {
+            name: itemName.trim(),
+            brand: itemBrand.trim() || undefined,
+            barcode: scannedCode || undefined,
+          },
+        ]);
+        if (aiRes[0]?.category) {
+          finalCategory = aiRes[0].category;
+          setItemCategory(finalCategory);
+          if (!userPickedUnitType) {
+            finalUnitType = aiRes[0].unitType;
+            setItemUnitType(finalUnitType);
+          }
+          setAiCategorized(true);
+        }
+      } catch (err) {
+        setAiError(err instanceof Error ? err.message : 'Erro ao classificar com IA.');
+        setIsClassifying(false);
+        return;
+      }
+      setIsClassifying(false);
+    }
+
+    const price = parseFloat(itemPrice.replace(',', '.')) || 0;
+    const parsedQty = parseFloat(itemQuantity.replace(',', '.'));
+    const quantity = finalUnitType === 'kg'
+      ? (!isNaN(parsedQty) && parsedQty > 0 ? parsedQty : 0)
+      : (!isNaN(parsedQty) && parsedQty >= 1 ? parsedQty : 1);
     const packageSize = parseInt(itemPackageSize) || 1;
 
     // Save to local barcode catalog for instant future scans & price recall
@@ -481,10 +608,10 @@ export const BarcodeScannerModal: React.FC<BarcodeScannerModalProps> = ({
       saveToCatalog(scannedCode, {
         name: itemName.trim(),
         brand: itemBrand.trim() || undefined,
-        category: itemCategory,
+        category: finalCategory,
         lastPrice: price > 0 ? price : undefined,
-        unitType: itemUnitType,
-        packageSize: itemUnitType === 'kg' ? 1 : packageSize,
+        unitType: finalUnitType,
+        packageSize: finalUnitType === 'kg' ? 1 : packageSize,
         imageUrl: productImage,
         updatedAt: new Date().toISOString(),
       });
@@ -495,9 +622,9 @@ export const BarcodeScannerModal: React.FC<BarcodeScannerModalProps> = ({
       brand: itemBrand.trim() || undefined,
       price,
       quantity,
-      packageSize: itemUnitType === 'kg' ? 1 : packageSize,
-      unitType: itemUnitType,
-      category: itemCategory,
+      packageSize: finalUnitType === 'kg' ? 1 : packageSize,
+      unitType: finalUnitType,
+      category: finalCategory,
       barcode: scannedCode || undefined,
     });
 
@@ -511,6 +638,13 @@ export const BarcodeScannerModal: React.FC<BarcodeScannerModalProps> = ({
       setItemPrice('');
       setItemQuantity('1');
       setItemPackageSize('1');
+      setItemCategory(defaultCategory || 'mercearia');
+      setItemUnitType('unit');
+      setAiCategorized(false);
+      setAiError(null);
+      setUserPickedCategory(false);
+      setUserPickedUnitType(false);
+      setUserEditedQuantity(false);
       setStep('scan');
     } else {
       stopCamera();
@@ -765,6 +899,11 @@ export const BarcodeScannerModal: React.FC<BarcodeScannerModalProps> = ({
                           Não catalogado — preencha abaixo
                         </span>
                       )}
+                      {aiCategorized && (
+                        <span className="text-[10px] font-bold bg-purple-100 text-purple-700 px-2 py-0.5 rounded-md flex items-center gap-1">
+                          <Sparkles size={10} /> Organizado por IA
+                        </span>
+                      )}
                     </div>
                     <p className="text-xs text-neutral-500 mt-1 truncate">
                       {itemName ? itemName : 'Digite o nome do produto para salvar no seu histórico'}
@@ -780,6 +919,13 @@ export const BarcodeScannerModal: React.FC<BarcodeScannerModalProps> = ({
                     <RotateCcw size={16} />
                   </button>
                 </div>
+
+                {aiError && (
+                  <div className="px-3.5 py-2.5 rounded-xl bg-red-50 border border-red-200 text-red-700 text-xs font-semibold flex items-center gap-2">
+                    <AlertCircle size={15} className="flex-shrink-0" />
+                    <span className="flex-1">{aiError}</span>
+                  </div>
+                )}
 
                 {/* Editable Fields */}
                 <div className="space-y-3">
@@ -814,12 +960,34 @@ export const BarcodeScannerModal: React.FC<BarcodeScannerModalProps> = ({
                     </div>
 
                     <div className="space-y-1">
-                      <label className="text-[10px] font-bold uppercase tracking-wider text-neutral-400 flex items-center gap-1 ml-1">
-                        <Tag size={11} /> Categoria
-                      </label>
+                      <div className="flex items-center justify-between ml-1">
+                        <label className="text-[10px] font-bold uppercase tracking-wider text-neutral-400 flex items-center gap-1">
+                          <Tag size={11} /> Categoria
+                        </label>
+                        {itemName.trim() && (
+                          <button
+                            type="button"
+                            onClick={handleClassifyCurrentName}
+                            disabled={isClassifying}
+                            className="text-[10px] font-bold text-purple-600 hover:text-purple-800 flex items-center gap-1 disabled:opacity-50"
+                            title="Identificar categoria automaticamente com IA"
+                          >
+                            {isClassifying ? (
+                              <Loader2 size={10} className="animate-spin" />
+                            ) : (
+                              <Sparkles size={10} />
+                            )}
+                            Auto IA
+                          </button>
+                        )}
+                      </div>
                       <select
                         value={itemCategory}
-                        onChange={(e) => setItemCategory(e.target.value)}
+                        onChange={(e) => {
+                          setItemCategory(e.target.value);
+                          setUserPickedCategory(true);
+                          setAiCategorized(false);
+                        }}
                         className="w-full px-3.5 py-2.5 bg-neutral-50 border border-neutral-200 rounded-xl focus:outline-none focus:ring-2 focus:ring-orange-500/20 focus:border-orange-500 text-sm font-medium text-neutral-700 cursor-pointer"
                       >
                         {categories.map((cat) => (
@@ -835,7 +1003,13 @@ export const BarcodeScannerModal: React.FC<BarcodeScannerModalProps> = ({
                   <div className="flex bg-neutral-100 p-1 rounded-xl gap-1">
                     <button
                       type="button"
-                      onClick={() => setItemUnitType('unit')}
+                      onClick={() => {
+                        setItemUnitType('unit');
+                        setUserPickedUnitType(true);
+                        if (!userEditedQuantity || !itemQuantity) {
+                          setItemQuantity('1');
+                        }
+                      }}
                       className={`flex-1 py-1.5 rounded-lg text-xs font-bold transition-all ${
                         itemUnitType === 'unit'
                           ? 'bg-white text-neutral-900 shadow-xs'
@@ -846,7 +1020,13 @@ export const BarcodeScannerModal: React.FC<BarcodeScannerModalProps> = ({
                     </button>
                     <button
                       type="button"
-                      onClick={() => setItemUnitType('kg')}
+                      onClick={() => {
+                        setItemUnitType('kg');
+                        setUserPickedUnitType(true);
+                        if (!userEditedQuantity) {
+                          setItemQuantity('');
+                        }
+                      }}
                       className={`flex-1 py-1.5 rounded-lg text-xs font-bold transition-all ${
                         itemUnitType === 'kg'
                           ? 'bg-white text-neutral-900 shadow-xs'
@@ -897,7 +1077,10 @@ export const BarcodeScannerModal: React.FC<BarcodeScannerModalProps> = ({
                             type="number"
                             min="1"
                             value={itemQuantity}
-                            onChange={(e) => setItemQuantity(e.target.value)}
+                            onChange={(e) => {
+                              setItemQuantity(e.target.value);
+                              setUserEditedQuantity(true);
+                            }}
                             className="w-full px-3 py-2.5 bg-neutral-50 border border-neutral-200 rounded-xl focus:outline-none focus:ring-2 focus:ring-orange-500/20 focus:border-orange-500 text-sm font-semibold"
                           />
                         </div>
@@ -905,14 +1088,18 @@ export const BarcodeScannerModal: React.FC<BarcodeScannerModalProps> = ({
                     ) : (
                       <div className="col-span-2 space-y-1">
                         <label className="text-[10px] font-bold uppercase tracking-wider text-neutral-400 flex items-center gap-1 ml-1">
-                          <TrendingDown size={11} /> Peso Total (kg)
+                          <TrendingDown size={11} /> Peso Total (kg) — opc.
                         </label>
                         <input
                           type="number"
                           step="0.001"
-                          min="0.001"
+                          min="0"
+                          placeholder="0,000 (opcional)"
                           value={itemQuantity}
-                          onChange={(e) => setItemQuantity(e.target.value)}
+                          onChange={(e) => {
+                            setItemQuantity(e.target.value);
+                            setUserEditedQuantity(true);
+                          }}
                           className="w-full px-3 py-2.5 bg-neutral-50 border border-neutral-200 rounded-xl focus:outline-none focus:ring-2 focus:ring-orange-500/20 focus:border-orange-500 text-sm font-semibold"
                         />
                       </div>
@@ -925,19 +1112,19 @@ export const BarcodeScannerModal: React.FC<BarcodeScannerModalProps> = ({
                   <button
                     type="button"
                     onClick={() => commitItem(true)}
-                    disabled={!itemName.trim()}
+                    disabled={!itemName.trim() || isClassifying}
                     className="flex-1 py-3 px-4 bg-orange-50 hover:bg-orange-100 disabled:opacity-50 text-orange-600 font-bold text-xs rounded-xl border border-orange-200 transition-all flex items-center justify-center gap-1.5"
                     id="btn-barcode-add-and-continue"
                   >
-                    <ScanBarcode size={16} /> Adicionar e Ler Próximo
+                    {isClassifying ? <Loader2 size={16} className="animate-spin" /> : <ScanBarcode size={16} />} Adicionar e Ler Próximo
                   </button>
                   <button
                     type="submit"
-                    disabled={!itemName.trim()}
+                    disabled={!itemName.trim() || isClassifying}
                     className="flex-1 py-3 px-4 bg-neutral-900 hover:bg-neutral-800 disabled:opacity-50 text-white font-bold text-xs rounded-xl transition-all flex items-center justify-center gap-1.5 shadow-md"
                     id="btn-barcode-add-close"
                   >
-                    <Plus size={16} /> Adicionar à Lista
+                    {isClassifying ? <Loader2 size={16} className="animate-spin" /> : <Plus size={16} />} Adicionar à Lista
                   </button>
                 </div>
               </form>
