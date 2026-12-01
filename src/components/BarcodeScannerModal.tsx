@@ -60,6 +60,8 @@ interface BarcodeScannerModalProps {
   categories: CategoryOption[];
   defaultCategory: string;
   autoCategorizeAI?: boolean;
+  cloudCatalog?: Record<string, CatalogEntry>;
+  onSaveCatalogEntry?: (barcode: string, entry: CatalogEntry) => void;
   onAddItem: (item: ScannedProductInput) => void;
 }
 
@@ -155,9 +157,14 @@ interface LookupResult {
   packageSize?: number;
 }
 
-const lookupBarcodeProduct = async (code: string, defaultCategory: string): Promise<LookupResult> => {
+const lookupBarcodeProduct = async (
+  code: string,
+  defaultCategory: string,
+  cloudCatalog?: Record<string, CatalogEntry>
+): Promise<LookupResult> => {
   const catalog = loadCatalog();
-  const localHit = catalog[code];
+  const safeKey = code.replace(/[^a-zA-Z0-9_-]/g, '_').slice(0, 40);
+  const localHit = cloudCatalog?.[safeKey] || cloudCatalog?.[code] || catalog[code];
 
   if (localHit && localHit.name) {
     return {
@@ -243,6 +250,8 @@ export const BarcodeScannerModal: React.FC<BarcodeScannerModalProps> = ({
   categories,
   defaultCategory,
   autoCategorizeAI = true,
+  cloudCatalog,
+  onSaveCatalogEntry,
   onAddItem,
 }) => {
   const [step, setStep] = useState<'scan' | 'loading' | 'review'>('scan');
@@ -324,13 +333,13 @@ export const BarcodeScannerModal: React.FC<BarcodeScannerModalProps> = ({
     setUserPickedUnitType(false);
     setUserEditedQuantity(false);
 
-    const result = await lookupBarcodeProduct(code, defaultCategory || 'mercearia');
+    const result = await lookupBarcodeProduct(code, defaultCategory || 'mercearia', cloudCatalog);
 
     let resolvedCategory = result.category || defaultCategory || 'mercearia';
     let resolvedUnitType: 'unit' | 'kg' = result.unitType || 'unit';
     let classifiedByAI = false;
 
-    if (autoCategorizeAI && result.found && result.name && navigator.onLine) {
+    if (autoCategorizeAI && result.found && result.name) {
       try {
         const meaningfulTags = result.rawTags?.filter(
           (t) => !UMBRELLA_OFF_TAGS.has(t.toLowerCase())
@@ -367,7 +376,7 @@ export const BarcodeScannerModal: React.FC<BarcodeScannerModalProps> = ({
     setItemQuantity(resolvedUnitType === 'kg' ? '' : '1');
     setStep('review');
     processingCodeRef.current = false;
-  }, [autoCategorizeAI, defaultCategory, stopCamera]);
+  }, [autoCategorizeAI, cloudCatalog, defaultCategory, stopCamera]);
 
   const startCamera = useCallback(async (deviceId?: string) => {
     if (!isOpen || step !== 'scan') return;
@@ -568,7 +577,7 @@ export const BarcodeScannerModal: React.FC<BarcodeScannerModalProps> = ({
     let finalCategory = itemCategory;
     let finalUnitType: 'unit' | 'kg' = itemUnitType;
 
-    if (autoCategorizeAI && !aiCategorized && !userPickedCategory && navigator.onLine) {
+    if (autoCategorizeAI && !aiCategorized && !userPickedCategory) {
       setIsClassifying(true);
       setAiError(null);
       try {
@@ -603,9 +612,9 @@ export const BarcodeScannerModal: React.FC<BarcodeScannerModalProps> = ({
       : (!isNaN(parsedQty) && parsedQty >= 1 ? parsedQty : 1);
     const packageSize = parseInt(itemPackageSize) || 1;
 
-    // Save to local barcode catalog for instant future scans & price recall
+    // Save to local & cloud barcode catalog for instant future scans & price recall
     if (scannedCode) {
-      saveToCatalog(scannedCode, {
+      const catalogEntry: CatalogEntry = {
         name: itemName.trim(),
         brand: itemBrand.trim() || undefined,
         category: finalCategory,
@@ -614,7 +623,9 @@ export const BarcodeScannerModal: React.FC<BarcodeScannerModalProps> = ({
         packageSize: finalUnitType === 'kg' ? 1 : packageSize,
         imageUrl: productImage,
         updatedAt: new Date().toISOString(),
-      });
+      };
+      saveToCatalog(scannedCode, catalogEntry);
+      onSaveCatalogEntry?.(scannedCode, catalogEntry);
     }
 
     onAddItem({

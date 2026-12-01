@@ -3,9 +3,11 @@
  * SPDX-License-Identifier: Apache-2.0
  */
 
-import { useState, useEffect, useMemo, FormEvent, useRef, ChangeEvent, useCallback } from 'react';
+import { useState, useEffect, useMemo, FormEvent, useRef, useCallback } from 'react';
 import { motion, AnimatePresence } from 'motion/react';
 import { ResponsiveContainer, PieChart, Pie, Cell, Tooltip } from 'recharts';
+import { onAuthStateChanged, type User } from 'firebase/auth';
+import { deleteField } from 'firebase/firestore';
 import { ListsDashboard } from './components/ListsDashboard';
 import { BarcodeScannerModal, ScannedProductInput } from './components/BarcodeScannerModal';
 import { SplashScreen } from './components/SplashScreen';
@@ -31,14 +33,42 @@ import {
   Tag,
   Pencil,
   ArrowLeft,
-  Calendar,
   ScanBarcode,
   Wallet,
   AlertTriangle,
   Sparkles,
-  Loader2
+  Loader2,
+  Cloud,
+  LogOut
 } from 'lucide-react';
 import { categorizeProductsWithAI } from './utils/aiCategorize';
+import { auth, signInWithGoogle, signOutUser } from './firebase';
+import {
+  type CatalogEntry,
+  ensureUserProfile,
+  migrateLocalDataIfCloudEmpty,
+  subscribeShoppingLists,
+  subscribeListItems,
+  subscribeComparisons,
+  subscribeComparisonMarkets,
+  subscribeBarcodeCatalog,
+  createShoppingListDoc,
+  renameShoppingListDoc,
+  updateListSupermarketDoc,
+  updateListBudgetDoc,
+  deleteShoppingListDoc,
+  addShoppingItemsDocs,
+  updateShoppingItemFields,
+  batchUpdateItemsCategorization,
+  deleteShoppingItemDoc,
+  clearShoppingListItemsDocs,
+  createComparisonDoc,
+  deleteComparisonDoc,
+  addComparisonMarketDoc,
+  deleteComparisonMarketDoc,
+  upsertBarcodeCatalogDoc,
+  updateBarcodeCatalogPriceDoc,
+} from './services/firestoreSync';
 
 interface ShoppingItem {
   id: string;
@@ -182,8 +212,21 @@ export default function App() {
   const [showSplash, setShowSplash] = useState(true);
   const handleSplashFinish = useCallback(() => setShowSplash(false), []);
   const [activeTab, setActiveTab] = useState<'list' | 'compare'>('list');
-  
-  const [lists, setLists] = useState<ShoppingList[]>(() => {
+
+  // Firebase Auth & Cloud Firestore states
+  const [authUser, setAuthUser] = useState<User | null>(null);
+  const [authReady, setAuthReady] = useState(false);
+  const [isSigningIn, setIsSigningIn] = useState(false);
+  const [authError, setAuthError] = useState<string | null>(null);
+  const [syncStatus, setSyncStatus] = useState<'idle' | 'syncing' | 'synced'>('idle');
+
+  const [cloudListsMeta, setCloudListsMeta] = useState<Omit<ShoppingList, 'items'>[]>([]);
+  const [cloudItemsByList, setCloudItemsByList] = useState<Record<string, ShoppingItem[]>>({});
+  const [cloudCompMeta, setCloudCompMeta] = useState<Array<{ id: string; name: string; createdAtMs: number }>>([]);
+  const [cloudCompMarkets, setCloudCompMarkets] = useState<Record<string, ComparisonMarket[]>>({});
+  const [cloudCatalog, setCloudCatalog] = useState<Record<string, CatalogEntry>>({});
+
+  const [localLists, setLocalLists] = useState<ShoppingList[]>(() => {
     const saved = localStorage.getItem('shopping-lists-data');
     if (saved) {
       try {
@@ -214,10 +257,54 @@ export default function App() {
     }];
   });
 
+  const [localComparisons, setLocalComparisons] = useState<ComparisonItem[]>(() => {
+    const saved = localStorage.getItem('shopping-list-comparisons');
+    if (!saved) return [];
+    try {
+      return JSON.parse(saved);
+    } catch {
+      return [];
+    }
+  });
+
+  const cloudLists = useMemo<ShoppingList[]>(() => {
+    return cloudListsMeta.map((meta) => ({
+      ...meta,
+      items: cloudItemsByList[meta.id] || [],
+    }));
+  }, [cloudListsMeta, cloudItemsByList]);
+
+  const cloudComparisons = useMemo<ComparisonItem[]>(() => {
+    return cloudCompMeta.map((meta) => ({
+      id: meta.id,
+      name: meta.name,
+      markets: cloudCompMarkets[meta.id] || [],
+    }));
+  }, [cloudCompMeta, cloudCompMarkets]);
+
+  const lists = authUser ? cloudLists : localLists;
+  const comparisonItems = authUser ? cloudComparisons : localComparisons;
+
+  const localListsRef = useRef(localLists);
+  localListsRef.current = localLists;
+  const localComparisonsRef = useRef(localComparisons);
+  localComparisonsRef.current = localComparisons;
+  const authUserRef = useRef<User | null>(authUser);
+  authUserRef.current = authUser;
+  const priceDebounceRef = useRef<Record<string, number>>({});
+  const weightDebounceRef = useRef<Record<string, number>>({});
+  const marketDebounceRef = useRef<Record<string, number>>({});
+
   const [activeListId, setActiveListId] = useState<string>(() => {
     const savedActiveId = localStorage.getItem('shopping-active-list-id');
     return savedActiveId || 'default';
   });
+
+  useEffect(() => {
+    if (lists.length > 0 && !lists.some((l) => l.id === activeListId)) {
+      setActiveListId(lists[0].id);
+    }
+  }, [lists, activeListId]);
 
   const activeList = useMemo(() => {
     const found = lists.find(l => l.id === activeListId);
@@ -228,13 +315,23 @@ export default function App() {
 
   const updateItemsForList = useCallback(
     (targetListId: string, newItemsOrFn: ShoppingItem[] | ((prev: ShoppingItem[]) => ShoppingItem[])) => {
-      setLists(prevLists => prevLists.map(list => {
-        if (list.id === targetListId) {
-          const nextItems = typeof newItemsOrFn === 'function' ? newItemsOrFn(list.items) : newItemsOrFn;
-          return { ...list, items: nextItems };
-        }
-        return list;
-      }));
+      if (authUserRef.current) {
+        setCloudItemsByList((prevMap) => {
+          const current = prevMap[targetListId] || [];
+          const next = typeof newItemsOrFn === 'function' ? newItemsOrFn(current) : newItemsOrFn;
+          return { ...prevMap, [targetListId]: next };
+        });
+      } else {
+        setLocalLists((prevLists) =>
+          prevLists.map((list) => {
+            if (list.id === targetListId) {
+              const nextItems = typeof newItemsOrFn === 'function' ? newItemsOrFn(list.items) : newItemsOrFn;
+              return { ...list, items: nextItems };
+            }
+            return list;
+          })
+        );
+      }
     },
     []
   );
@@ -245,15 +342,25 @@ export default function App() {
 
   const supermarketName = activeList.supermarketName || '';
   const setSupermarketName = (name: string) => {
-    setLists(prevLists => prevLists.map(list => 
-      list.id === activeList.id ? { ...list, supermarketName: name } : list
-    ));
+    const targetListId = activeList.id;
+    if (authUser) {
+      setCloudListsMeta((prev) =>
+        prev.map((list) => (list.id === targetListId ? { ...list, supermarketName: name } : list))
+      );
+      if (marketDebounceRef.current[targetListId]) {
+        window.clearTimeout(marketDebounceRef.current[targetListId]);
+      }
+      const uid = authUser.uid;
+      marketDebounceRef.current[targetListId] = window.setTimeout(() => {
+        delete marketDebounceRef.current[targetListId];
+        void updateListSupermarketDoc(uid, targetListId, name);
+      }, 450);
+    } else {
+      setLocalLists((prevLists) =>
+        prevLists.map((list) => (list.id === targetListId ? { ...list, supermarketName: name } : list))
+      );
+    }
   };
-
-  const [comparisonItems, setComparisonItems] = useState<ComparisonItem[]>(() => {
-    const saved = localStorage.getItem('shopping-list-comparisons');
-    return saved ? JSON.parse(saved) : [];
-  });
 
   // Modal and custom list states
   const [showNewListModal, setShowNewListModal] = useState(false);
@@ -374,8 +481,169 @@ export default function App() {
   }, []);
 
   useEffect(() => {
-    localStorage.setItem('shopping-lists-data', JSON.stringify(lists));
-  }, [lists]);
+    let active = true;
+    let unsubLists: (() => void) | null = null;
+    let unsubComps: (() => void) | null = null;
+    let unsubCatalog: (() => void) | null = null;
+    const itemUnsubs = new Map<string, () => void>();
+    const marketUnsubs = new Map<string, () => void>();
+
+    const cleanupSubscriptions = () => {
+      if (unsubLists) { unsubLists(); unsubLists = null; }
+      if (unsubComps) { unsubComps(); unsubComps = null; }
+      if (unsubCatalog) { unsubCatalog(); unsubCatalog = null; }
+      itemUnsubs.forEach((unsub) => unsub());
+      itemUnsubs.clear();
+      marketUnsubs.forEach((unsub) => unsub());
+      marketUnsubs.clear();
+    };
+
+    const unsubAuth = onAuthStateChanged(auth, async (user) => {
+      cleanupSubscriptions();
+
+      if (!active) return;
+
+      if (!user) {
+        setAuthUser(null);
+        setAuthReady(true);
+        setSyncStatus('idle');
+        setCloudListsMeta([]);
+        setCloudItemsByList({});
+        setCloudCompMeta([]);
+        setCloudCompMarkets({});
+        setCloudCatalog({});
+        return;
+      }
+
+      setAuthUser(user);
+      setAuthReady(true);
+      setAuthError(null);
+      setSyncStatus('syncing');
+
+      try {
+        await ensureUserProfile(user);
+        let localCatalog: Record<string, CatalogEntry> = {};
+        try {
+          const rawCatalog = localStorage.getItem('shopping-barcode-catalog');
+          if (rawCatalog) localCatalog = JSON.parse(rawCatalog);
+        } catch {
+          localCatalog = {};
+        }
+        await migrateLocalDataIfCloudEmpty(
+          user.uid,
+          localListsRef.current,
+          localComparisonsRef.current,
+          localCatalog
+        );
+      } catch (err) {
+        if (active) {
+          console.error('Auth/migration setup error:', err);
+          setAuthError('Não foi possível sincronizar com a nuvem. Verifique sua conexão e tente novamente.');
+          setSyncStatus('idle');
+        }
+        return;
+      }
+
+      if (!active) return;
+
+      unsubLists = subscribeShoppingLists(user.uid, (metas) => {
+        setCloudListsMeta(metas);
+        setSyncStatus('synced');
+
+        const nextIds = new Set(metas.map((m) => m.id));
+        for (const [lid, unsub] of itemUnsubs.entries()) {
+          if (!nextIds.has(lid)) {
+            unsub();
+            itemUnsubs.delete(lid);
+            setCloudItemsByList((prev) => {
+              const copy = { ...prev };
+              delete copy[lid];
+              return copy;
+            });
+          }
+        }
+        for (const meta of metas) {
+          if (!itemUnsubs.has(meta.id)) {
+            const unsub = subscribeListItems(user.uid, meta.id, (listItems) => {
+              setCloudItemsByList((prev) => ({ ...prev, [meta.id]: listItems }));
+            });
+            itemUnsubs.set(meta.id, unsub);
+          }
+        }
+      });
+
+      unsubComps = subscribeComparisons(user.uid, (comps) => {
+        setCloudCompMeta(comps);
+        const nextIds = new Set(comps.map((c) => c.id));
+        for (const [cid, unsub] of marketUnsubs.entries()) {
+          if (!nextIds.has(cid)) {
+            unsub();
+            marketUnsubs.delete(cid);
+            setCloudCompMarkets((prev) => {
+              const copy = { ...prev };
+              delete copy[cid];
+              return copy;
+            });
+          }
+        }
+        for (const comp of comps) {
+          if (!marketUnsubs.has(comp.id)) {
+            const unsub = subscribeComparisonMarkets(user.uid, comp.id, (markets) => {
+              setCloudCompMarkets((prev) => ({ ...prev, [comp.id]: markets }));
+            });
+            marketUnsubs.set(comp.id, unsub);
+          }
+        }
+      });
+
+      unsubCatalog = subscribeBarcodeCatalog(user.uid, (catalog) => {
+        setCloudCatalog(catalog);
+      });
+    });
+
+    return () => {
+      active = false;
+      unsubAuth();
+      cleanupSubscriptions();
+      Object.keys(priceDebounceRef.current).forEach((k) => window.clearTimeout(priceDebounceRef.current[k]));
+      Object.keys(weightDebounceRef.current).forEach((k) => window.clearTimeout(weightDebounceRef.current[k]));
+      Object.keys(marketDebounceRef.current).forEach((k) => window.clearTimeout(marketDebounceRef.current[k]));
+    };
+  }, []);
+
+  const handleGoogleSignIn = async () => {
+    setIsSigningIn(true);
+    setAuthError(null);
+    try {
+      await signInWithGoogle();
+    } catch (err: unknown) {
+      const code = (err as { code?: string })?.code || '';
+      if (code === 'auth/popup-closed-by-user' || code === 'auth/cancelled-popup-request') {
+        // User dismissed popup manually
+      } else if (code === 'auth/popup-blocked') {
+        setAuthError('O navegador bloqueou a janela de login. Permita pop-ups e tente novamente.');
+      } else if (code === 'auth/unauthorized-domain') {
+        setAuthError('Domínio ainda não autorizado no Firebase Authentication. Adicione este domínio em Domínios autorizados.');
+      } else {
+        setAuthError('Não foi possível entrar com o Google. Verifique sua conexão e tente novamente.');
+      }
+    } finally {
+      setIsSigningIn(false);
+    }
+  };
+
+  const handleSignOut = async () => {
+    setAuthError(null);
+    try {
+      await signOutUser();
+    } catch {
+      setAuthError('Erro ao sair da conta.');
+    }
+  };
+
+  useEffect(() => {
+    localStorage.setItem('shopping-lists-data', JSON.stringify(localLists));
+  }, [localLists]);
 
   useEffect(() => {
     localStorage.setItem('shopping-active-list-id', activeListId);
@@ -386,8 +654,8 @@ export default function App() {
   }, [viewState]);
 
   useEffect(() => {
-    localStorage.setItem('shopping-list-comparisons', JSON.stringify(comparisonItems));
-  }, [comparisonItems]);
+    localStorage.setItem('shopping-list-comparisons', JSON.stringify(localComparisons));
+  }, [localComparisons]);
 
   useEffect(() => {
     localStorage.setItem('shopping-entry-mode', entryMode);
@@ -401,15 +669,27 @@ export default function App() {
     if (!name.trim()) return;
     const normalized = (budgetRaw || '').replace(',', '.').replace(/[^0-9.]/g, '');
     const parsedBudget = parseFloat(normalized);
+    const validBudget = !isNaN(parsedBudget) && parsedBudget > 0 ? parsedBudget : undefined;
     const newListId = crypto.randomUUID();
     const newList: ShoppingList = {
       id: newListId,
       name: name.trim(),
       items: [],
       createdAt: new Date().toISOString(),
-      budget: !isNaN(parsedBudget) && parsedBudget > 0 ? parsedBudget : undefined
+      budget: validBudget,
     };
-    setLists([...lists, newList]);
+
+    if (authUser) {
+      setCloudListsMeta((prev) => [
+        ...prev,
+        { id: newListId, name: newList.name, createdAt: newList.createdAt, budget: validBudget },
+      ]);
+      setCloudItemsByList((prev) => ({ ...prev, [newListId]: [] }));
+      void createShoppingListDoc(authUser.uid, newListId, newList.name, validBudget);
+    } else {
+      setLocalLists([...localLists, newList]);
+    }
+
     setActiveListId(newListId);
     setViewState('items');
     setNewListName('');
@@ -418,9 +698,17 @@ export default function App() {
   };
 
   const updateListBudget = (id: string, budget?: number) => {
-    setLists(prevLists => prevLists.map(list =>
-      list.id === id ? { ...list, budget: budget && budget > 0 ? budget : undefined } : list
-    ));
+    const validBudget = budget && budget > 0 ? budget : undefined;
+    if (authUser) {
+      setCloudListsMeta((prev) =>
+        prev.map((list) => (list.id === id ? { ...list, budget: validBudget } : list))
+      );
+      void updateListBudgetDoc(authUser.uid, id, validBudget);
+    } else {
+      setLocalLists((prevLists) =>
+        prevLists.map((list) => (list.id === id ? { ...list, budget: validBudget } : list))
+      );
+    }
   };
 
   const deleteList = (id: string) => {
@@ -432,12 +720,20 @@ export default function App() {
 
   const confirmDeleteList = () => {
     if (!listToDelete) return;
-    const nextLists = lists.filter(l => l.id !== listToDelete.id);
-    setLists(nextLists);
-    if (activeListId === listToDelete.id) {
+    const targetId = listToDelete.id;
+    const nextLists = lists.filter(l => l.id !== targetId);
+
+    if (authUser) {
+      setCloudListsMeta((prev) => prev.filter((l) => l.id !== targetId));
+      void deleteShoppingListDoc(authUser.uid, targetId);
+    } else {
+      setLocalLists(nextLists);
+    }
+
+    if (activeListId === targetId) {
       setActiveListId(nextLists[0]?.id || '');
     }
-    if (viewState === 'items' && (activeListId === listToDelete.id || nextLists.length === 0)) {
+    if (viewState === 'items' && (activeListId === targetId || nextLists.length === 0)) {
       setViewState('dashboard');
     }
     setListToDelete(null);
@@ -445,9 +741,17 @@ export default function App() {
 
   const renameList = (id: string, newName: string) => {
     if (!newName.trim()) return;
-    setLists(prevLists => prevLists.map(list => 
-      list.id === id ? { ...list, name: newName.trim() } : list
-    ));
+    const trimmed = newName.trim();
+    if (authUser) {
+      setCloudListsMeta((prev) =>
+        prev.map((list) => (list.id === id ? { ...list, name: trimmed } : list))
+      );
+      void renameShoppingListDoc(authUser.uid, id, trimmed);
+    } else {
+      setLocalLists((prevLists) =>
+        prevLists.map((list) => (list.id === id ? { ...list, name: trimmed } : list))
+      );
+    }
     setShowRenameModal(false);
   };
 
@@ -475,22 +779,37 @@ export default function App() {
       ? (!isNaN(parsedQuantity) && parsedQuantity > 0 ? parsedQuantity : 0)
       : (!isNaN(parsedQuantity) && parsedQuantity >= 1 ? parsedQuantity : 1);
     const packageSize = parseInt(editItemPackageSize) || 1;
+    const finalPackageSize = editItemUnitType === 'kg' ? 1 : packageSize;
+    const trimmedName = editItemName.trim();
+    const trimmedBrand = editItemBrand.trim();
 
     setItems(prevItems => prevItems.map(item => {
       if (item.id === id) {
         return {
           ...item,
-          name: editItemName.trim(),
-          brand: editItemBrand.trim() || undefined,
+          name: trimmedName,
+          brand: trimmedBrand || undefined,
           price,
           quantity,
-          packageSize: editItemUnitType === 'kg' ? 1 : packageSize,
+          packageSize: finalPackageSize,
           unitType: editItemUnitType,
           category: editItemCategory
         };
       }
       return item;
     }));
+
+    if (authUser) {
+      void updateShoppingItemFields(authUser.uid, activeList.id, id, {
+        name: trimmedName.slice(0, 160),
+        brand: trimmedBrand ? trimmedBrand.slice(0, 80) : deleteField(),
+        price,
+        quantity,
+        packageSize: finalPackageSize,
+        unitType: editItemUnitType,
+        category: editItemCategory,
+      });
+    }
 
     setEditingItemId(null);
   };
@@ -542,6 +861,31 @@ export default function App() {
           }
         });
         if (resolvedById.size > 0) {
+          const cloudUpdates: Array<{
+            itemId: string;
+            category: string;
+            unitType: 'unit' | 'kg';
+            quantity: number;
+            packageSize: number;
+          }> = [];
+
+          entries.forEach(({ item }) => {
+            const resolved = resolvedById.get(item.id);
+            if (!resolved) return;
+            const nextUnitType = resolved.manualUnitType ? item.unitType : resolved.unitType;
+            const nextQuantity =
+              nextUnitType === 'kg'
+                ? (resolved.manualQuantity ? item.quantity : 0)
+                : (item.quantity > 0 ? item.quantity : 1);
+            cloudUpdates.push({
+              itemId: item.id,
+              category: resolved.category,
+              unitType: nextUnitType,
+              quantity: nextQuantity,
+              packageSize: nextUnitType === 'kg' ? 1 : item.packageSize,
+            });
+          });
+
           updateItemsForList(targetListId, (prev) =>
             prev.map((item) => {
               const resolved = resolvedById.get(item.id);
@@ -560,6 +904,10 @@ export default function App() {
               };
             })
           );
+
+          if (authUserRef.current && cloudUpdates.length > 0) {
+            void batchUpdateItemsCategorization(authUserRef.current.uid, targetListId, cloudUpdates);
+          }
         }
       } catch (err) {
         setAiError(
@@ -649,7 +997,7 @@ export default function App() {
       : (!isNaN(parsedQty) && parsedQty >= 1 ? parsedQty : 1);
     const packageSize = parseInt(newItemPackageSize) || 1;
     const targetListId = activeList.id;
-    const shouldAutoCategorize = autoCategorizeAI && !isOffline;
+    const shouldAutoCategorize = autoCategorizeAI;
     const manualUnitType = userPickedUnitType;
     const manualQuantity = userEditedQuantity;
 
@@ -666,6 +1014,10 @@ export default function App() {
     };
 
     updateItemsForList(targetListId, (prev) => [newItem, ...prev]);
+    if (authUser) {
+      void addShoppingItemsDocs(authUser.uid, targetListId, [newItem]);
+    }
+
     setNewItemName('');
     setNewItemBrand('');
     setNewItemPrice('');
@@ -697,7 +1049,7 @@ export default function App() {
     if (parsedBatchLines.length === 0) return;
 
     const targetListId = activeList.id;
-    const shouldAutoCategorize = autoCategorizeAI && !isOffline;
+    const shouldAutoCategorize = autoCategorizeAI;
 
     const created: ShoppingItem[] = parsedBatchLines.map(name => ({
       id: crypto.randomUUID(),
@@ -711,6 +1063,9 @@ export default function App() {
     }));
 
     updateItemsForList(targetListId, (prev) => [...created.slice().reverse(), ...prev]);
+    if (authUser) {
+      void addShoppingItemsDocs(authUser.uid, targetListId, created);
+    }
     setBatchItemsText('');
     setAiError(null);
 
@@ -721,10 +1076,6 @@ export default function App() {
 
   const organizeListWithAI = async () => {
     if (items.length === 0 || isOrganizingList) return;
-    if (isOffline) {
-      setAiError('Você está offline. Conecte-se à internet para organizar com a IA.');
-      return;
-    }
 
     const targetListId = activeList.id;
     const snapshot = items;
@@ -755,6 +1106,33 @@ export default function App() {
       });
 
       if (resolvedById.size > 0) {
+        const cloudUpdates: Array<{
+          itemId: string;
+          category: string;
+          unitType: 'unit' | 'kg';
+          quantity: number;
+          packageSize: number;
+        }> = [];
+
+        snapshot.forEach((item) => {
+          const resolved = resolvedById.get(item.id);
+          if (!resolved) return;
+          const convertedToKg = resolved.unitType === 'kg' && item.unitType !== 'kg';
+          const convertedToUnit = resolved.unitType === 'unit' && item.unitType !== 'unit';
+          const nextQuantity = convertedToKg && item.quantity === 1
+            ? 0
+            : convertedToUnit && item.quantity <= 0
+              ? 1
+              : item.quantity;
+          cloudUpdates.push({
+            itemId: item.id,
+            category: resolved.category,
+            unitType: resolved.unitType,
+            quantity: nextQuantity,
+            packageSize: resolved.unitType === 'kg' ? 1 : item.packageSize,
+          });
+        });
+
         updateItemsForList(targetListId, (prev) =>
           prev.map((item) => {
             const resolved = resolvedById.get(item.id);
@@ -775,6 +1153,10 @@ export default function App() {
             };
           })
         );
+
+        if (authUserRef.current && cloudUpdates.length > 0) {
+          void batchUpdateItemsCategorization(authUserRef.current.uid, targetListId, cloudUpdates);
+        }
       }
     } catch (err) {
       setAiError(
@@ -796,10 +1178,12 @@ export default function App() {
     const normalized = rawPrice.replace(',', '.').replace(/[^0-9.]/g, '');
     const parsed = parseFloat(normalized);
     const nextPrice = !isNaN(parsed) && parsed >= 0 ? parsed : 0;
+    const targetListId = activeList.id;
+    const targetItem = items.find((i) => i.id === id);
 
     setItems(prevItems => prevItems.map(item => {
       if (item.id === id) {
-        if (item.barcode && nextPrice > 0) {
+        if (!authUser && item.barcode && nextPrice > 0) {
           try {
             const rawCatalog = localStorage.getItem('shopping-barcode-catalog');
             const catalog = rawCatalog ? JSON.parse(rawCatalog) : {};
@@ -816,6 +1200,22 @@ export default function App() {
       }
       return item;
     }));
+
+    if (authUser) {
+      const debounceKey = `${targetListId}:${id}`;
+      if (priceDebounceRef.current[debounceKey]) {
+        window.clearTimeout(priceDebounceRef.current[debounceKey]);
+      }
+      const uid = authUser.uid;
+      const barcode = targetItem?.barcode;
+      priceDebounceRef.current[debounceKey] = window.setTimeout(() => {
+        delete priceDebounceRef.current[debounceKey];
+        void updateShoppingItemFields(uid, targetListId, id, { price: nextPrice });
+        if (barcode && nextPrice > 0) {
+          void updateBarcodeCatalogPriceDoc(uid, barcode, nextPrice);
+        }
+      }, 450);
+    }
   };
 
   const startInlinePriceEdit = (item: ShoppingItem) => {
@@ -839,10 +1239,23 @@ export default function App() {
     const normalized = rawWeight.replace(',', '.').replace(/[^0-9.]/g, '');
     const parsed = parseFloat(normalized);
     const nextWeight = !isNaN(parsed) && parsed > 0 ? parsed : 0;
+    const targetListId = activeList.id;
 
     setItems(prevItems => prevItems.map(item =>
       item.id === id ? { ...item, quantity: nextWeight } : item
     ));
+
+    if (authUser) {
+      const debounceKey = `${targetListId}:${id}`;
+      if (weightDebounceRef.current[debounceKey]) {
+        window.clearTimeout(weightDebounceRef.current[debounceKey]);
+      }
+      const uid = authUser.uid;
+      weightDebounceRef.current[debounceKey] = window.setTimeout(() => {
+        delete weightDebounceRef.current[debounceKey];
+        void updateShoppingItemFields(uid, targetListId, id, { quantity: nextWeight });
+      }, 450);
+    }
   };
 
   const startInlineWeightEdit = (item: ShoppingItem) => {
@@ -863,29 +1276,61 @@ export default function App() {
   };
 
   const removeItem = (id: string) => {
+    const targetListId = activeList.id;
+    const debounceKey = `${targetListId}:${id}`;
+    if (priceDebounceRef.current[debounceKey]) {
+      window.clearTimeout(priceDebounceRef.current[debounceKey]);
+      delete priceDebounceRef.current[debounceKey];
+    }
+    if (weightDebounceRef.current[debounceKey]) {
+      window.clearTimeout(weightDebounceRef.current[debounceKey]);
+      delete weightDebounceRef.current[debounceKey];
+    }
+
     setItems(items.filter(item => item.id !== id));
+    if (authUser) {
+      void deleteShoppingItemDoc(authUser.uid, targetListId, id);
+    }
   };
 
   const toggleComplete = (id: string) => {
+    const target = items.find(i => i.id === id);
+    if (!target) return;
+    const nextCompleted = !target.completed;
     setItems(items.map(item => 
-      item.id === id ? { ...item, completed: !item.completed } : item
+      item.id === id ? { ...item, completed: nextCompleted } : item
     ));
+    if (authUser) {
+      void updateShoppingItemFields(authUser.uid, activeList.id, id, { completed: nextCompleted });
+    }
   };
 
   const toggleItemUnitType = (id: string) => {
+    const target = items.find(i => i.id === id);
+    if (!target) return;
+    const nextUnitType: 'unit' | 'kg' = target.unitType === 'kg' ? 'unit' : 'kg';
+    const nextQuantity = nextUnitType === 'kg'
+      ? (target.quantity === 1 ? 0 : target.quantity)
+      : (target.quantity > 0 ? target.quantity : 1);
+    const nextPackageSize = nextUnitType === 'kg' ? 1 : (target.packageSize || 1);
+
     setItems(prev => prev.map(item => {
       if (item.id !== id) return item;
-      const nextUnitType: 'unit' | 'kg' = item.unitType === 'kg' ? 'unit' : 'kg';
-      const nextQuantity = nextUnitType === 'kg'
-        ? (item.quantity === 1 ? 0 : item.quantity)
-        : (item.quantity > 0 ? item.quantity : 1);
       return {
         ...item,
         unitType: nextUnitType,
         quantity: nextQuantity,
-        packageSize: nextUnitType === 'kg' ? 1 : (item.packageSize || 1),
+        packageSize: nextPackageSize,
       };
     }));
+
+    if (authUser) {
+      void updateShoppingItemFields(authUser.uid, activeList.id, id, {
+        unitType: nextUnitType,
+        quantity: nextQuantity,
+        packageSize: nextPackageSize,
+      });
+    }
   };
 
   const addScannedItem = (scanned: ScannedProductInput) => {
@@ -902,6 +1347,9 @@ export default function App() {
       barcode: scanned.barcode,
     };
     setItems(prevItems => [newItem, ...prevItems]);
+    if (authUser) {
+      void addShoppingItemsDocs(authUser.uid, activeList.id, [newItem]);
+    }
   };
 
   const clearList = () => {
@@ -909,8 +1357,12 @@ export default function App() {
   };
 
   const confirmClearList = () => {
+    const idsToClear = items.map(i => i.id);
     setItems([]);
     setShowClearListModal(false);
+    if (authUser && idsToClear.length > 0) {
+      void clearShoppingListItemsDocs(authUser.uid, activeList.id, idsToClear);
+    }
   };
 
   const grandTotal = useMemo(() => {
@@ -1031,38 +1483,70 @@ export default function App() {
       markets: []
     };
     
-    setComparisonItems([newItem, ...comparisonItems]);
+    if (authUser) {
+      setCloudCompMeta((prev) => [{ id: newItem.id, name: newItem.name, createdAtMs: Date.now() }, ...prev]);
+      setCloudCompMarkets((prev) => ({ ...prev, [newItem.id]: [] }));
+      void createComparisonDoc(authUser.uid, newItem.id, newItem.name);
+    } else {
+      setLocalComparisons([newItem, ...localComparisons]);
+    }
     setNewCompItemName('');
   };
 
   const addMarketToComparison = (itemId: string, marketName: string, price: number) => {
     if (!marketName.trim() || isNaN(price)) return;
-    
-    setComparisonItems(comparisonItems.map(item => {
-      if (item.id === itemId) {
-        return {
-          ...item,
-          markets: [...item.markets, { id: crypto.randomUUID(), name: marketName.trim(), price }]
-        };
-      }
-      return item;
-    }));
+    const newMarket: ComparisonMarket = {
+      id: crypto.randomUUID(),
+      name: marketName.trim(),
+      price,
+    };
+
+    if (authUser) {
+      setCloudCompMarkets((prev) => ({
+        ...prev,
+        [itemId]: [...(prev[itemId] || []), newMarket],
+      }));
+      void addComparisonMarketDoc(authUser.uid, itemId, newMarket.id, newMarket.name, newMarket.price);
+    } else {
+      setLocalComparisons(localComparisons.map(item => {
+        if (item.id === itemId) {
+          return {
+            ...item,
+            markets: [...item.markets, newMarket]
+          };
+        }
+        return item;
+      }));
+    }
   };
 
   const removeMarketFromComparison = (itemId: string, marketId: string) => {
-    setComparisonItems(comparisonItems.map(item => {
-      if (item.id === itemId) {
-        return {
-          ...item,
-          markets: item.markets.filter(m => m.id !== marketId)
-        };
-      }
-      return item;
-    }));
+    if (authUser) {
+      setCloudCompMarkets((prev) => ({
+        ...prev,
+        [itemId]: (prev[itemId] || []).filter((m) => m.id !== marketId),
+      }));
+      void deleteComparisonMarketDoc(authUser.uid, itemId, marketId);
+    } else {
+      setLocalComparisons(localComparisons.map(item => {
+        if (item.id === itemId) {
+          return {
+            ...item,
+            markets: item.markets.filter(m => m.id !== marketId)
+          };
+        }
+        return item;
+      }));
+    }
   };
 
   const removeComparisonItem = (id: string) => {
-    setComparisonItems(comparisonItems.filter(item => item.id !== id));
+    if (authUser) {
+      setCloudCompMeta((prev) => prev.filter((item) => item.id !== id));
+      void deleteComparisonDoc(authUser.uid, id);
+    } else {
+      setLocalComparisons(localComparisons.filter(item => item.id !== id));
+    }
   };
 
   return (
@@ -1104,8 +1588,69 @@ export default function App() {
             <ShoppingCart size={32} />
           </motion.div>
           <h1 className="text-4xl font-bold tracking-tight mb-2">Lista de Compras</h1>
+
+          {/* Cloud Sync / Google Account Bar */}
+          {authReady && (
+            <div className="mt-4 flex flex-col items-center gap-2">
+              {authUser ? (
+                <div className="inline-flex items-center gap-2.5 bg-white/95 backdrop-blur-md border border-emerald-200 rounded-2xl px-3.5 py-2 shadow-xs">
+                  <span
+                    className={`w-2 h-2 rounded-full ${
+                      syncStatus === 'syncing' ? 'bg-amber-500 animate-pulse' : 'bg-emerald-500'
+                    }`}
+                  />
+                  <Cloud size={15} className="text-emerald-600 flex-shrink-0" />
+                  <span className="text-xs font-bold text-neutral-800 max-w-[180px] truncate">
+                    {authUser.displayName || authUser.email || 'Conta Google'}
+                  </span>
+                  <span className="text-[11px] font-semibold text-emerald-700 hidden sm:inline">
+                    {syncStatus === 'syncing' ? 'Sincronizando...' : 'Nuvem sincronizada'}
+                  </span>
+                  <button
+                    type="button"
+                    onClick={handleSignOut}
+                    className="ml-1 inline-flex items-center gap-1 text-xs font-bold text-neutral-500 hover:text-red-600 bg-neutral-100 hover:bg-red-50 px-2.5 py-1 rounded-xl transition-all"
+                    id="btn-sign-out"
+                    title="Sair da conta Google"
+                  >
+                    <LogOut size={13} /> Sair
+                  </button>
+                </div>
+              ) : (
+                <button
+                  type="button"
+                  onClick={handleGoogleSignIn}
+                  disabled={isSigningIn}
+                  className="inline-flex items-center gap-2 bg-white/95 hover:bg-white text-neutral-800 border border-neutral-200 hover:border-orange-300 rounded-2xl px-4 py-2 text-xs font-bold shadow-xs transition-all disabled:opacity-60"
+                  id="btn-google-sync"
+                >
+                  {isSigningIn ? (
+                    <Loader2 size={15} className="animate-spin text-orange-500" />
+                  ) : (
+                    <Cloud size={15} className="text-orange-500" />
+                  )}
+                  {isSigningIn ? 'Conectando...' : 'Sincronizar na nuvem com Google'}
+                </button>
+              )}
+
+              {authError && (
+                <div className="max-w-md bg-red-50 border border-red-200 text-red-700 rounded-2xl px-3.5 py-2 text-xs font-semibold flex items-center gap-2 shadow-xs">
+                  <AlertTriangle size={14} className="text-red-500 flex-shrink-0" />
+                  <span className="text-left">{authError}</span>
+                  <button
+                    type="button"
+                    onClick={() => setAuthError(null)}
+                    className="text-red-400 hover:text-red-700 ml-1"
+                    aria-label="Fechar erro de autenticação"
+                  >
+                    <X size={14} />
+                  </button>
+                </div>
+              )}
+            </div>
+          )}
           
-          <div className="max-w-xs mx-auto mt-6 relative">
+          <div className="max-w-xs mx-auto mt-5 relative">
             <div className="absolute inset-y-0 left-3 flex items-center pointer-events-none text-neutral-400">
               <Store size={18} />
             </div>
@@ -1426,6 +1971,12 @@ export default function App() {
           categories={CATEGORIES}
           defaultCategory={newItemCategory}
           autoCategorizeAI={autoCategorizeAI}
+          cloudCatalog={authUser ? cloudCatalog : undefined}
+          onSaveCatalogEntry={(barcode, entry) => {
+            if (authUser) {
+              void upsertBarcodeCatalogDoc(authUser.uid, barcode, entry);
+            }
+          }}
           onAddItem={addScannedItem}
         />
 
@@ -1697,7 +2248,7 @@ export default function App() {
                         <label className="text-xs font-semibold uppercase tracking-wider text-neutral-400 flex items-center gap-1.5 ml-1">
                           <Tag size={12} /> Categoria
                         </label>
-                        {autoCategorizeAI && !isOffline ? (
+                        {autoCategorizeAI ? (
                           <div className="w-full px-3 py-3 bg-purple-50/70 border border-purple-200 rounded-xl text-purple-700 font-bold text-xs flex items-center justify-between gap-1.5">
                             <span className="flex items-center gap-1.5 truncate">
                               <Sparkles size={13} className="flex-shrink-0" /> Automática (IA)
@@ -1750,17 +2301,17 @@ export default function App() {
                               }
                             }}
                             className={`px-2.5 rounded-xl text-xs font-bold transition-all flex-shrink-0 ${
-                              autoCategorizeAI && !userPickedUnitType && !isOffline
+                              autoCategorizeAI && !userPickedUnitType
                                 ? 'bg-purple-50 hover:bg-purple-100 text-purple-700 border border-purple-200'
                                 : 'bg-neutral-100 hover:bg-neutral-200 text-neutral-600'
                             }`}
                             title={
-                              autoCategorizeAI && !userPickedUnitType && !isOffline
+                              autoCategorizeAI && !userPickedUnitType
                                 ? 'Medida automática pela IA (clique para fixar un/kg)'
                                 : 'Alternar entre Unidade e Kg'
                             }
                           >
-                            {autoCategorizeAI && !userPickedUnitType && !isOffline
+                            {autoCategorizeAI && !userPickedUnitType
                               ? 'IA'
                               : newItemUnitType === 'unit'
                                 ? 'un'
@@ -1810,7 +2361,7 @@ export default function App() {
                       <label className="text-xs font-semibold uppercase tracking-wider text-neutral-400 flex items-center gap-1.5 ml-1">
                         <Tag size={12} /> Categoria
                       </label>
-                      {autoCategorizeAI && !isOffline ? (
+                      {autoCategorizeAI ? (
                         <div className="w-full px-4 py-3 bg-purple-50/70 border border-purple-200 rounded-xl text-purple-700 font-bold text-xs flex items-center justify-between gap-2">
                           <span className="flex items-center gap-1.5">
                             <Sparkles size={14} /> A IA separa cada item na categoria certa
@@ -1880,7 +2431,7 @@ export default function App() {
                         <label className="text-xs font-semibold uppercase tracking-wider text-neutral-400 flex items-center gap-1.5 ml-1">
                           <Tag size={12} /> Categoria
                         </label>
-                        {autoCategorizeAI && !isOffline ? (
+                        {autoCategorizeAI ? (
                           <div className="w-full px-3.5 py-3 bg-purple-50/70 border border-purple-200 rounded-xl text-purple-700 font-bold text-xs flex items-center justify-between gap-1.5">
                             <span className="flex items-center gap-1.5 truncate">
                               <Sparkles size={13} className="flex-shrink-0" /> Automática (IA)

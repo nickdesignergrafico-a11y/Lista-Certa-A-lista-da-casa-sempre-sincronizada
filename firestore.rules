@@ -1,0 +1,310 @@
+rules_version = '2';
+service cloud.firestore {
+  match /databases/{database}/documents {
+    // 1. Global Safety Net (Default Deny)
+    match /{document=**} {
+      allow read, write: if false;
+    }
+
+    // 2. Hardened Global Helpers
+    function incoming() {
+      return request.resource.data;
+    }
+
+    function existing() {
+      return resource.data;
+    }
+
+    function isSignedIn() {
+      return request.auth != null;
+    }
+
+    function isVerifiedUser() {
+      return isSignedIn() && request.auth.token.email_verified == true;
+    }
+
+    function isValidId(id) {
+      return id is string && id.size() >= 1 && id.size() <= 128 && id.matches('^[a-zA-Z0-9_\\-]+$');
+    }
+
+    function isOwner(userId) {
+      return isVerifiedUser() && request.auth.uid == userId;
+    }
+
+    function isValidCategory(cat) {
+      return cat is string && cat in [
+        'mercearia',
+        'hortifruti',
+        'limpeza',
+        'higiene',
+        'carnes',
+        'bebidas',
+        'outros'
+      ];
+    }
+
+    function isValidUnitType(unitType) {
+      return unitType is string && unitType in ['unit', 'kg'];
+    }
+
+    // 3. Entity Validation Blueprints (Anti-Update-Gap)
+    function isValidUser(data, userId) {
+      return data.keys().hasAll(['uid', 'displayName', 'createdAt', 'updatedAt'])
+        && data.keys().hasOnly(['uid', 'displayName', 'createdAt', 'updatedAt'])
+        && data.uid == userId
+        && data.uid == request.auth.uid
+        && data.displayName is string && data.displayName.size() >= 1 && data.displayName.size() <= 100
+        && data.createdAt is timestamp
+        && data.updatedAt is timestamp;
+    }
+
+    function isValidShoppingList(data, userId, listId) {
+      return data.keys().hasAll(['id', 'ownerId', 'name', 'createdAt', 'updatedAt'])
+        && data.keys().hasOnly(['id', 'ownerId', 'name', 'supermarketName', 'budget', 'createdAt', 'updatedAt'])
+        && data.id == listId
+        && isValidId(data.id)
+        && data.ownerId == userId
+        && data.ownerId == request.auth.uid
+        && data.name is string && data.name.size() >= 1 && data.name.size() <= 100
+        && (!('supermarketName' in data) || (data.supermarketName is string && data.supermarketName.size() <= 100))
+        && (!('budget' in data) || ((data.budget is int || data.budget is float) && data.budget >= 0 && data.budget <= 10000000))
+        && data.createdAt is timestamp
+        && data.updatedAt is timestamp;
+    }
+
+    function isValidShoppingItem(data, userId, listId, itemId) {
+      return data.keys().hasAll([
+          'id', 'listId', 'ownerId', 'name', 'price', 'quantity',
+          'packageSize', 'unitType', 'completed', 'category', 'createdAt', 'updatedAt'
+        ])
+        && data.keys().hasOnly([
+          'id', 'listId', 'ownerId', 'name', 'brand', 'price', 'quantity',
+          'packageSize', 'unitType', 'completed', 'category', 'barcode', 'createdAt', 'updatedAt'
+        ])
+        && data.id == itemId
+        && isValidId(data.id)
+        && data.listId == listId
+        && isValidId(data.listId)
+        && data.ownerId == userId
+        && data.ownerId == request.auth.uid
+        && data.name is string && data.name.size() >= 1 && data.name.size() <= 160
+        && (!('brand' in data) || (data.brand is string && data.brand.size() <= 80))
+        && (data.price is int || data.price is float) && data.price >= 0 && data.price <= 1000000
+        && (data.quantity is int || data.quantity is float) && data.quantity >= 0 && data.quantity <= 100000
+        && data.packageSize is int && data.packageSize >= 1 && data.packageSize <= 10000
+        && isValidUnitType(data.unitType)
+        && data.completed is bool
+        && isValidCategory(data.category)
+        && (!('barcode' in data) || (data.barcode is string && data.barcode.size() <= 40))
+        && data.createdAt is timestamp
+        && data.updatedAt is timestamp;
+    }
+
+    function isValidComparisonItem(data, userId, comparisonId) {
+      return data.keys().hasAll(['id', 'ownerId', 'name', 'createdAt', 'updatedAt'])
+        && data.keys().hasOnly(['id', 'ownerId', 'name', 'createdAt', 'updatedAt'])
+        && data.id == comparisonId
+        && isValidId(data.id)
+        && data.ownerId == userId
+        && data.ownerId == request.auth.uid
+        && data.name is string && data.name.size() >= 1 && data.name.size() <= 160
+        && data.createdAt is timestamp
+        && data.updatedAt is timestamp;
+    }
+
+    function isValidComparisonMarket(data, userId, comparisonId, marketId) {
+      return data.keys().hasAll(['id', 'comparisonId', 'ownerId', 'name', 'price', 'createdAt', 'updatedAt'])
+        && data.keys().hasOnly(['id', 'comparisonId', 'ownerId', 'name', 'price', 'createdAt', 'updatedAt'])
+        && data.id == marketId
+        && isValidId(data.id)
+        && data.comparisonId == comparisonId
+        && isValidId(data.comparisonId)
+        && data.ownerId == userId
+        && data.ownerId == request.auth.uid
+        && data.name is string && data.name.size() >= 1 && data.name.size() <= 100
+        && (data.price is int || data.price is float) && data.price >= 0 && data.price <= 1000000
+        && data.createdAt is timestamp
+        && data.updatedAt is timestamp;
+    }
+
+    function isValidBarcodeEntry(data, userId, barcode) {
+      return data.keys().hasAll([
+          'barcode', 'ownerId', 'name', 'category', 'unitType', 'packageSize', 'createdAt', 'updatedAt'
+        ])
+        && data.keys().hasOnly([
+          'barcode', 'ownerId', 'name', 'brand', 'category', 'lastPrice',
+          'unitType', 'packageSize', 'imageUrl', 'createdAt', 'updatedAt'
+        ])
+        && data.barcode == barcode
+        && data.barcode is string && data.barcode.size() >= 1 && data.barcode.size() <= 40
+        && data.barcode.matches('^[a-zA-Z0-9_\\-]+$')
+        && data.ownerId == userId
+        && data.ownerId == request.auth.uid
+        && data.name is string && data.name.size() >= 1 && data.name.size() <= 160
+        && (!('brand' in data) || (data.brand is string && data.brand.size() <= 80))
+        && isValidCategory(data.category)
+        && (!('lastPrice' in data) || ((data.lastPrice is int || data.lastPrice is float) && data.lastPrice >= 0 && data.lastPrice <= 1000000))
+        && isValidUnitType(data.unitType)
+        && data.packageSize is int && data.packageSize >= 1 && data.packageSize <= 10000
+        && (!('imageUrl' in data) || (data.imageUrl is string && data.imageUrl.size() <= 500))
+        && data.createdAt is timestamp
+        && data.updatedAt is timestamp;
+    }
+
+    // 4. Collection Rules
+    match /users/{userId} {
+      allow get: if isValidId(userId) && isOwner(userId);
+      allow list: if false;
+      allow create: if isValidId(userId)
+        && isOwner(userId)
+        && isValidUser(incoming(), userId)
+        && incoming().createdAt == request.time
+        && incoming().updatedAt == request.time;
+      allow update: if isValidId(userId)
+        && isOwner(userId)
+        && isValidUser(incoming(), userId)
+        && incoming().uid == existing().uid
+        && incoming().createdAt == existing().createdAt
+        && incoming().updatedAt == request.time
+        && incoming().diff(existing()).affectedKeys().hasOnly(['displayName', 'updatedAt']);
+      allow delete: if false;
+
+      match /lists/{listId} {
+        allow get: if isValidId(userId) && isValidId(listId) && isOwner(userId);
+        allow list: if isOwner(userId) && existing().ownerId == request.auth.uid;
+        allow create: if isValidId(userId)
+          && isValidId(listId)
+          && isOwner(userId)
+          && isValidShoppingList(incoming(), userId, listId)
+          && incoming().createdAt == request.time
+          && incoming().updatedAt == request.time;
+        allow update: if isValidId(userId)
+          && isValidId(listId)
+          && isOwner(userId)
+          && isValidShoppingList(incoming(), userId, listId)
+          && incoming().id == existing().id
+          && incoming().ownerId == existing().ownerId
+          && incoming().createdAt == existing().createdAt
+          && incoming().updatedAt == request.time
+          && (
+            incoming().diff(existing()).affectedKeys().hasOnly(['name', 'updatedAt'])
+            || incoming().diff(existing()).affectedKeys().hasOnly(['supermarketName', 'updatedAt'])
+            || incoming().diff(existing()).affectedKeys().hasOnly(['budget', 'updatedAt'])
+          );
+        allow delete: if isValidId(userId) && isValidId(listId) && isOwner(userId);
+
+        match /items/{itemId} {
+          function listParentExists() {
+            return exists(/databases/$(database)/documents/users/$(userId)/lists/$(listId))
+              && get(/databases/$(database)/documents/users/$(userId)/lists/$(listId)).data.ownerId == request.auth.uid;
+          }
+
+          allow get: if isValidId(userId) && isValidId(listId) && isValidId(itemId) && isOwner(userId);
+          allow list: if isOwner(userId) && existing().ownerId == request.auth.uid;
+          allow create: if isValidId(userId)
+            && isValidId(listId)
+            && isValidId(itemId)
+            && isOwner(userId)
+            && isValidShoppingItem(incoming(), userId, listId, itemId)
+            && incoming().createdAt == request.time
+            && incoming().updatedAt == request.time
+            && listParentExists();
+          allow update: if isValidId(userId)
+            && isValidId(listId)
+            && isValidId(itemId)
+            && isOwner(userId)
+            && isValidShoppingItem(incoming(), userId, listId, itemId)
+            && incoming().id == existing().id
+            && incoming().listId == existing().listId
+            && incoming().ownerId == existing().ownerId
+            && incoming().createdAt == existing().createdAt
+            && incoming().updatedAt == request.time
+            && (
+              incoming().diff(existing()).affectedKeys().hasOnly(['completed', 'updatedAt'])
+              || incoming().diff(existing()).affectedKeys().hasOnly(['price', 'updatedAt'])
+              || incoming().diff(existing()).affectedKeys().hasOnly(['quantity', 'updatedAt'])
+              || incoming().diff(existing()).affectedKeys().hasOnly(['unitType', 'quantity', 'packageSize', 'updatedAt'])
+              || incoming().diff(existing()).affectedKeys().hasOnly(['category', 'unitType', 'quantity', 'packageSize', 'updatedAt'])
+              || incoming().diff(existing()).affectedKeys().hasOnly(['name', 'brand', 'price', 'quantity', 'packageSize', 'unitType', 'category', 'updatedAt'])
+            );
+          allow delete: if isValidId(userId) && isValidId(listId) && isValidId(itemId) && isOwner(userId);
+        }
+      }
+
+      match /comparisons/{comparisonId} {
+        allow get: if isValidId(userId) && isValidId(comparisonId) && isOwner(userId);
+        allow list: if isOwner(userId) && existing().ownerId == request.auth.uid;
+        allow create: if isValidId(userId)
+          && isValidId(comparisonId)
+          && isOwner(userId)
+          && isValidComparisonItem(incoming(), userId, comparisonId)
+          && incoming().createdAt == request.time
+          && incoming().updatedAt == request.time;
+        allow update: if isValidId(userId)
+          && isValidId(comparisonId)
+          && isOwner(userId)
+          && isValidComparisonItem(incoming(), userId, comparisonId)
+          && incoming().id == existing().id
+          && incoming().ownerId == existing().ownerId
+          && incoming().createdAt == existing().createdAt
+          && incoming().updatedAt == request.time
+          && incoming().diff(existing()).affectedKeys().hasOnly(['name', 'updatedAt']);
+        allow delete: if isValidId(userId) && isValidId(comparisonId) && isOwner(userId);
+
+        match /markets/{marketId} {
+          function comparisonParentExists() {
+            return exists(/databases/$(database)/documents/users/$(userId)/comparisons/$(comparisonId))
+              && get(/databases/$(database)/documents/users/$(userId)/comparisons/$(comparisonId)).data.ownerId == request.auth.uid;
+          }
+
+          allow get: if isValidId(userId) && isValidId(comparisonId) && isValidId(marketId) && isOwner(userId);
+          allow list: if isOwner(userId) && existing().ownerId == request.auth.uid;
+          allow create: if isValidId(userId)
+            && isValidId(comparisonId)
+            && isValidId(marketId)
+            && isOwner(userId)
+            && isValidComparisonMarket(incoming(), userId, comparisonId, marketId)
+            && incoming().createdAt == request.time
+            && incoming().updatedAt == request.time
+            && comparisonParentExists();
+          allow update: if isValidId(userId)
+            && isValidId(comparisonId)
+            && isValidId(marketId)
+            && isOwner(userId)
+            && isValidComparisonMarket(incoming(), userId, comparisonId, marketId)
+            && incoming().id == existing().id
+            && incoming().comparisonId == existing().comparisonId
+            && incoming().ownerId == existing().ownerId
+            && incoming().createdAt == existing().createdAt
+            && incoming().updatedAt == request.time
+            && incoming().diff(existing()).affectedKeys().hasOnly(['name', 'price', 'updatedAt']);
+          allow delete: if isValidId(userId) && isValidId(comparisonId) && isValidId(marketId) && isOwner(userId);
+        }
+      }
+
+      match /barcodeCatalog/{barcode} {
+        allow get: if isValidId(userId) && isValidId(barcode) && isOwner(userId);
+        allow list: if isOwner(userId) && existing().ownerId == request.auth.uid;
+        allow create: if isValidId(userId)
+          && isValidId(barcode)
+          && isOwner(userId)
+          && isValidBarcodeEntry(incoming(), userId, barcode)
+          && incoming().createdAt == request.time
+          && incoming().updatedAt == request.time;
+        allow update: if isValidId(userId)
+          && isValidId(barcode)
+          && isOwner(userId)
+          && isValidBarcodeEntry(incoming(), userId, barcode)
+          && incoming().barcode == existing().barcode
+          && incoming().ownerId == existing().ownerId
+          && incoming().createdAt == existing().createdAt
+          && incoming().updatedAt == request.time
+          && (
+            incoming().diff(existing()).affectedKeys().hasOnly(['lastPrice', 'updatedAt'])
+            || incoming().diff(existing()).affectedKeys().hasOnly(['name', 'brand', 'category', 'lastPrice', 'unitType', 'packageSize', 'imageUrl', 'updatedAt'])
+          );
+        allow delete: if isValidId(userId) && isValidId(barcode) && isOwner(userId);
+      }
+    }
+  }
+}

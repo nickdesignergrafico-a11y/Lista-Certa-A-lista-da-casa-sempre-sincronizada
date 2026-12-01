@@ -1,0 +1,327 @@
+{
+  "entities": {
+    "User": {
+      "title": "User",
+      "description": "Perfil básico do usuário autenticado (sem PII sensível).",
+      "type": "object",
+      "properties": {
+        "uid": {
+          "type": "string",
+          "maxLength": 128,
+          "pattern": "^[a-zA-Z0-9_\\-]+$"
+        },
+        "displayName": {
+          "type": "string",
+          "minLength": 1,
+          "maxLength": 100
+        },
+        "createdAt": {
+          "type": "string",
+          "format": "date-time"
+        },
+        "updatedAt": {
+          "type": "string",
+          "format": "date-time"
+        }
+      },
+      "required": ["uid", "displayName", "createdAt", "updatedAt"]
+    },
+    "ShoppingList": {
+      "title": "ShoppingList",
+      "description": "Lista de compras pertencente a um usuário.",
+      "type": "object",
+      "properties": {
+        "id": {
+          "type": "string",
+          "maxLength": 128,
+          "pattern": "^[a-zA-Z0-9_\\-]+$"
+        },
+        "ownerId": {
+          "type": "string",
+          "maxLength": 128,
+          "pattern": "^[a-zA-Z0-9_\\-]+$"
+        },
+        "name": {
+          "type": "string",
+          "minLength": 1,
+          "maxLength": 100
+        },
+        "supermarketName": {
+          "type": "string",
+          "maxLength": 100
+        },
+        "budget": {
+          "type": "number"
+        },
+        "createdAt": {
+          "type": "string",
+          "format": "date-time"
+        },
+        "updatedAt": {
+          "type": "string",
+          "format": "date-time"
+        }
+      },
+      "required": ["id", "ownerId", "name", "createdAt", "updatedAt"]
+    },
+    "ShoppingItem": {
+      "title": "ShoppingItem",
+      "description": "Produto dentro de uma lista de compras.",
+      "type": "object",
+      "properties": {
+        "id": {
+          "type": "string",
+          "maxLength": 128,
+          "pattern": "^[a-zA-Z0-9_\\-]+$"
+        },
+        "listId": {
+          "type": "string",
+          "maxLength": 128,
+          "pattern": "^[a-zA-Z0-9_\\-]+$"
+        },
+        "ownerId": {
+          "type": "string",
+          "maxLength": 128,
+          "pattern": "^[a-zA-Z0-9_\\-]+$"
+        },
+        "name": {
+          "type": "string",
+          "minLength": 1,
+          "maxLength": 160
+        },
+        "brand": {
+          "type": "string",
+          "maxLength": 80
+        },
+        "price": {
+          "type": "number"
+        },
+        "quantity": {
+          "type": "number"
+        },
+        "packageSize": {
+          "type": "integer"
+        },
+        "unitType": {
+          "type": "string",
+          "enum": ["unit", "kg"]
+        },
+        "completed": {
+          "type": "boolean"
+        },
+        "category": {
+          "type": "string",
+          "enum": [
+            "mercearia",
+            "hortifruti",
+            "limpeza",
+            "higiene",
+            "carnes",
+            "bebidas",
+            "outros"
+          ]
+        },
+        "barcode": {
+          "type": "string",
+          "maxLength": 40
+        },
+        "createdAt": {
+          "type": "string",
+          "format": "date-time"
+        },
+        "updatedAt": {
+          "type": "string",
+          "format": "date-time"
+        }
+      },
+      "required": [
+        "id",
+        "listId",
+        "ownerId",
+        "name",
+        "price",
+        "quantity",
+        "packageSize",
+        "unitType",
+        "completed",
+        "category",
+        "createdAt",
+        "updatedAt"
+      ]
+    },
+    "ComparisonItem": {
+      "title": "ComparisonItem",
+      "description": "Produto monitorado para comparação de preços entre mercados.",
+      "type": "object",
+      "properties": {
+        "id": {
+          "type": "string",
+          "maxLength": 128,
+          "pattern": "^[a-zA-Z0-9_\\-]+$"
+        },
+        "ownerId": {
+          "type": "string",
+          "maxLength": 128,
+          "pattern": "^[a-zA-Z0-9_\\-]+$"
+        },
+        "name": {
+          "type": "string",
+          "minLength": 1,
+          "maxLength": 160
+        },
+        "createdAt": {
+          "type": "string",
+          "format": "date-time"
+        },
+        "updatedAt": {
+          "type": "string",
+          "format": "date-time"
+        }
+      },
+      "required": ["id", "ownerId", "name", "createdAt", "updatedAt"]
+    },
+    "ComparisonMarket": {
+      "title": "ComparisonMarket",
+      "description": "Registro de preço de um mercado para um item comparado.",
+      "type": "object",
+      "properties": {
+        "id": {
+          "type": "string",
+          "maxLength": 128,
+          "pattern": "^[a-zA-Z0-9_\\-]+$"
+        },
+        "comparisonId": {
+          "type": "string",
+          "maxLength": 128,
+          "pattern": "^[a-zA-Z0-9_\\-]+$"
+        },
+        "ownerId": {
+          "type": "string",
+          "maxLength": 128,
+          "pattern": "^[a-zA-Z0-9_\\-]+$"
+        },
+        "name": {
+          "type": "string",
+          "minLength": 1,
+          "maxLength": 100
+        },
+        "price": {
+          "type": "number"
+        },
+        "createdAt": {
+          "type": "string",
+          "format": "date-time"
+        },
+        "updatedAt": {
+          "type": "string",
+          "format": "date-time"
+        }
+      },
+      "required": [
+        "id",
+        "comparisonId",
+        "ownerId",
+        "name",
+        "price",
+        "createdAt",
+        "updatedAt"
+      ]
+    },
+    "BarcodeCatalogEntry": {
+      "title": "BarcodeCatalogEntry",
+      "description": "Catálogo pessoal de produtos lidos por código de barras e último preço.",
+      "type": "object",
+      "properties": {
+        "barcode": {
+          "type": "string",
+          "maxLength": 40,
+          "pattern": "^[a-zA-Z0-9_\\-]+$"
+        },
+        "ownerId": {
+          "type": "string",
+          "maxLength": 128,
+          "pattern": "^[a-zA-Z0-9_\\-]+$"
+        },
+        "name": {
+          "type": "string",
+          "minLength": 1,
+          "maxLength": 160
+        },
+        "brand": {
+          "type": "string",
+          "maxLength": 80
+        },
+        "category": {
+          "type": "string",
+          "enum": [
+            "mercearia",
+            "hortifruti",
+            "limpeza",
+            "higiene",
+            "carnes",
+            "bebidas",
+            "outros"
+          ]
+        },
+        "lastPrice": {
+          "type": "number"
+        },
+        "unitType": {
+          "type": "string",
+          "enum": ["unit", "kg"]
+        },
+        "packageSize": {
+          "type": "integer"
+        },
+        "imageUrl": {
+          "type": "string",
+          "maxLength": 500
+        },
+        "createdAt": {
+          "type": "string",
+          "format": "date-time"
+        },
+        "updatedAt": {
+          "type": "string",
+          "format": "date-time"
+        }
+      },
+      "required": [
+        "barcode",
+        "ownerId",
+        "name",
+        "category",
+        "unitType",
+        "packageSize",
+        "createdAt",
+        "updatedAt"
+      ]
+    }
+  },
+  "firestore": {
+    "/users/{userId}": {
+      "schema": { "$ref": "#/entities/User" },
+      "description": "Perfil do usuário proprietário das listas."
+    },
+    "/users/{userId}/lists/{listId}": {
+      "schema": { "$ref": "#/entities/ShoppingList" },
+      "description": "Listas de compras do usuário."
+    },
+    "/users/{userId}/lists/{listId}/items/{itemId}": {
+      "schema": { "$ref": "#/entities/ShoppingItem" },
+      "description": "Itens pertencentes a uma lista de compras."
+    },
+    "/users/{userId}/comparisons/{comparisonId}": {
+      "schema": { "$ref": "#/entities/ComparisonItem" },
+      "description": "Produtos para comparação de preços entre supermercados."
+    },
+    "/users/{userId}/comparisons/{comparisonId}/markets/{marketId}": {
+      "schema": { "$ref": "#/entities/ComparisonMarket" },
+      "description": "Preços por mercado para um item comparado."
+    },
+    "/users/{userId}/barcodeCatalog/{barcode}": {
+      "schema": { "$ref": "#/entities/BarcodeCatalogEntry" },
+      "description": "Histórico pessoal de produtos escaneados por código de barras."
+    }
+  }
+}
