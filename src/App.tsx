@@ -11,6 +11,7 @@ import { deleteField } from 'firebase/firestore';
 import { ListsDashboard } from './components/ListsDashboard';
 import { BarcodeScannerModal, ScannedProductInput } from './components/BarcodeScannerModal';
 import { SplashScreen } from './components/SplashScreen';
+import { AuthScreen } from './components/AuthScreen';
 import { 
   Plus, 
   Trash2, 
@@ -39,10 +40,11 @@ import {
   Sparkles,
   Loader2,
   Cloud,
-  LogOut
+  LogOut,
+  ShieldCheck
 } from 'lucide-react';
 import { categorizeProductsWithAI } from './utils/aiCategorize';
-import { auth, signInWithGoogle, signOutUser } from './firebase';
+import { auth, signOutUser } from './firebase';
 import {
   type CatalogEntry,
   ensureUserProfile,
@@ -208,6 +210,84 @@ function QuickWeightInput({
   );
 }
 
+interface LegacyBrowserBackup {
+  lists: ShoppingList[];
+  comparisons: ComparisonItem[];
+  catalog: Record<string, CatalogEntry>;
+  itemCount: number;
+}
+
+function readLegacyBrowserBackup(): LegacyBrowserBackup | null {
+  try {
+    let lists: ShoppingList[] = [];
+    const saved = localStorage.getItem('shopping-lists-data');
+    if (saved) {
+      const parsed = JSON.parse(saved);
+      if (Array.isArray(parsed)) lists = parsed;
+    } else {
+      const savedItems = localStorage.getItem('shopping-list-items');
+      const oldSupermarket = localStorage.getItem('shopping-list-supermarket') || '';
+      if (savedItems) {
+        const legacyItems = JSON.parse(savedItems);
+        if (Array.isArray(legacyItems) && legacyItems.length > 0) {
+          lists = [{
+            id: 'default',
+            name: 'Minha Lista',
+            items: legacyItems,
+            supermarketName: oldSupermarket,
+            createdAt: new Date().toISOString(),
+          }];
+        }
+      }
+    }
+
+    let comparisons: ComparisonItem[] = [];
+    const savedComps = localStorage.getItem('shopping-list-comparisons');
+    if (savedComps) {
+      const parsed = JSON.parse(savedComps);
+      if (Array.isArray(parsed)) comparisons = parsed;
+    }
+
+    let catalog: Record<string, CatalogEntry> = {};
+    const savedCatalog = localStorage.getItem('shopping-barcode-catalog');
+    if (savedCatalog) {
+      const parsed = JSON.parse(savedCatalog);
+      if (parsed && typeof parsed === 'object') catalog = parsed;
+    }
+
+    const itemCount = lists.reduce((sum, l) => sum + (Array.isArray(l.items) ? l.items.length : 0), 0);
+    const hasMeaningfulData =
+      lists.some(
+        (l) =>
+          (Array.isArray(l.items) && l.items.length > 0) ||
+          (l.name && l.name !== 'Minha Lista') ||
+          Boolean(l.budget) ||
+          Boolean(l.supermarketName)
+      ) ||
+      comparisons.length > 0 ||
+      Object.keys(catalog).length > 0;
+
+    if (!hasMeaningfulData) return null;
+    return { lists, comparisons, catalog, itemCount };
+  } catch {
+    return null;
+  }
+}
+
+function clearLegacyBrowserBackup() {
+  try {
+    localStorage.removeItem('shopping-lists-data');
+    localStorage.removeItem('shopping-list-items');
+    localStorage.removeItem('shopping-list-supermarket');
+    localStorage.removeItem('shopping-list-comparisons');
+    localStorage.removeItem('shopping-barcode-catalog');
+    localStorage.removeItem('shopping-active-list-id');
+    localStorage.removeItem('shopping-view-state');
+  } catch {
+    // ignore storage errors
+  }
+}
+
 export default function App() {
   const [showSplash, setShowSplash] = useState(true);
   const handleSplashFinish = useCallback(() => setShowSplash(false), []);
@@ -215,10 +295,13 @@ export default function App() {
 
   // Firebase Auth & Cloud Firestore states
   const [authUser, setAuthUser] = useState<User | null>(null);
+  const [authVerified, setAuthVerified] = useState(false);
   const [authReady, setAuthReady] = useState(false);
-  const [isSigningIn, setIsSigningIn] = useState(false);
+  const [authVerifyBump, setAuthVerifyBump] = useState(0);
   const [authError, setAuthError] = useState<string | null>(null);
   const [syncStatus, setSyncStatus] = useState<'idle' | 'syncing' | 'synced'>('idle');
+  const [legacyBackup, setLegacyBackup] = useState<LegacyBrowserBackup | null>(null);
+  const [isImportingLegacy, setIsImportingLegacy] = useState(false);
 
   const [cloudListsMeta, setCloudListsMeta] = useState<Omit<ShoppingList, 'items'>[]>([]);
   const [cloudItemsByList, setCloudItemsByList] = useState<Record<string, ShoppingItem[]>>({});
@@ -226,55 +309,14 @@ export default function App() {
   const [cloudCompMarkets, setCloudCompMarkets] = useState<Record<string, ComparisonMarket[]>>({});
   const [cloudCatalog, setCloudCatalog] = useState<Record<string, CatalogEntry>>({});
 
-  const [localLists, setLocalLists] = useState<ShoppingList[]>(() => {
-    const saved = localStorage.getItem('shopping-lists-data');
-    if (saved) {
-      try {
-        return JSON.parse(saved);
-      } catch (e) {
-        console.error('Error parsing shopping lists data', e);
-      }
-    }
-    
-    // Fallback/Migration for old data
-    const savedItems = localStorage.getItem('shopping-list-items');
-    const oldSupermarket = localStorage.getItem('shopping-list-supermarket') || '';
-    let legacyItems: ShoppingItem[] = [];
-    if (savedItems) {
-      try {
-        legacyItems = JSON.parse(savedItems);
-      } catch (e) {
-        console.error('Error parsing legacy shopping items', e);
-      }
-    }
-    
-    return [{
-      id: 'default',
-      name: 'Minha Lista',
-      items: legacyItems,
-      supermarketName: oldSupermarket,
-      createdAt: new Date().toISOString()
-    }];
-  });
-
-  const [localComparisons, setLocalComparisons] = useState<ComparisonItem[]>(() => {
-    const saved = localStorage.getItem('shopping-list-comparisons');
-    if (!saved) return [];
-    try {
-      return JSON.parse(saved);
-    } catch {
-      return [];
-    }
-  });
-
-  const cloudLists = useMemo<ShoppingList[]>(() => {
+  const lists = useMemo<ShoppingList[]>(() => {
     return cloudListsMeta.map((meta) => ({
       ...meta,
       items: cloudItemsByList[meta.id] || [],
     }));
   }, [cloudListsMeta, cloudItemsByList]);
 
-  const cloudComparisons = useMemo<ComparisonItem[]>(() => {
+  const comparisonItems = useMemo<ComparisonItem[]>(() => {
     return cloudCompMeta.map((meta) => ({
       id: meta.id,
       name: meta.name,
@@ -282,23 +324,13 @@ export default function App() {
     }));
   }, [cloudCompMeta, cloudCompMarkets]);
 
-  const lists = authUser ? cloudLists : localLists;
-  const comparisonItems = authUser ? cloudComparisons : localComparisons;
-
-  const localListsRef = useRef(localLists);
-  localListsRef.current = localLists;
-  const localComparisonsRef = useRef(localComparisons);
-  localComparisonsRef.current = localComparisons;
   const authUserRef = useRef<User | null>(authUser);
   authUserRef.current = authUser;
   const priceDebounceRef = useRef<Record<string, number>>({});
   const weightDebounceRef = useRef<Record<string, number>>({});
   const marketDebounceRef = useRef<Record<string, number>>({});
 
-  const [activeListId, setActiveListId] = useState<string>(() => {
-    const savedActiveId = localStorage.getItem('shopping-active-list-id');
-    return savedActiveId || 'default';
-  });
+  const [activeListId, setActiveListId] = useState<string>('');
 
   useEffect(() => {
     if (lists.length > 0 && !lists.some((l) => l.id === activeListId)) {
@@ -308,30 +340,19 @@ export default function App() {
 
   const activeList = useMemo(() => {
     const found = lists.find(l => l.id === activeListId);
-    return found || lists[0] || { id: 'default', name: 'Minha Lista', items: [], supermarketName: '' };
+    return found || lists[0] || { id: '', name: 'Minha Lista', items: [], supermarketName: '' };
   }, [lists, activeListId]);
 
   const items = activeList.items;
 
   const updateItemsForList = useCallback(
     (targetListId: string, newItemsOrFn: ShoppingItem[] | ((prev: ShoppingItem[]) => ShoppingItem[])) => {
-      if (authUserRef.current) {
-        setCloudItemsByList((prevMap) => {
-          const current = prevMap[targetListId] || [];
-          const next = typeof newItemsOrFn === 'function' ? newItemsOrFn(current) : newItemsOrFn;
-          return { ...prevMap, [targetListId]: next };
-        });
-      } else {
-        setLocalLists((prevLists) =>
-          prevLists.map((list) => {
-            if (list.id === targetListId) {
-              const nextItems = typeof newItemsOrFn === 'function' ? newItemsOrFn(list.items) : newItemsOrFn;
-              return { ...list, items: nextItems };
-            }
-            return list;
-          })
-        );
-      }
+      if (!targetListId) return;
+      setCloudItemsByList((prevMap) => {
+        const current = prevMap[targetListId] || [];
+        const next = typeof newItemsOrFn === 'function' ? newItemsOrFn(current) : newItemsOrFn;
+        return { ...prevMap, [targetListId]: next };
+      });
     },
     []
   );
@@ -343,23 +364,18 @@ export default function App() {
   const supermarketName = activeList.supermarketName || '';
   const setSupermarketName = (name: string) => {
     const targetListId = activeList.id;
-    if (authUser) {
-      setCloudListsMeta((prev) =>
-        prev.map((list) => (list.id === targetListId ? { ...list, supermarketName: name } : list))
-      );
-      if (marketDebounceRef.current[targetListId]) {
-        window.clearTimeout(marketDebounceRef.current[targetListId]);
-      }
-      const uid = authUser.uid;
-      marketDebounceRef.current[targetListId] = window.setTimeout(() => {
-        delete marketDebounceRef.current[targetListId];
-        void updateListSupermarketDoc(uid, targetListId, name);
-      }, 450);
-    } else {
-      setLocalLists((prevLists) =>
-        prevLists.map((list) => (list.id === targetListId ? { ...list, supermarketName: name } : list))
-      );
+    if (!authUser || !targetListId) return;
+    setCloudListsMeta((prev) =>
+      prev.map((list) => (list.id === targetListId ? { ...list, supermarketName: name } : list))
+    );
+    if (marketDebounceRef.current[targetListId]) {
+      window.clearTimeout(marketDebounceRef.current[targetListId]);
     }
+    const uid = authUser.uid;
+    marketDebounceRef.current[targetListId] = window.setTimeout(() => {
+      delete marketDebounceRef.current[targetListId];
+      void updateListSupermarketDoc(uid, targetListId, name);
+    }, 450);
   };
 
   // Modal and custom list states
@@ -374,10 +390,7 @@ export default function App() {
   const [showBarcodeScanner, setShowBarcodeScanner] = useState(false);
 
   // View state (Dashboard of lists vs Active items lists)
-  const [viewState, setViewState] = useState<'dashboard' | 'items'>(() => {
-    const saved = localStorage.getItem('shopping-view-state');
-    return (saved as 'dashboard' | 'items') || 'dashboard';
-  });
+  const [viewState, setViewState] = useState<'dashboard' | 'items'>('dashboard');
 
   const [listSearchQuery, setListSearchQuery] = useState('');
 
@@ -498,6 +511,35 @@ export default function App() {
       marketUnsubs.clear();
     };
 
+    const resetSessionState = () => {
+      setCloudListsMeta([]);
+      setCloudItemsByList({});
+      setCloudCompMeta([]);
+      setCloudCompMarkets({});
+      setCloudCatalog({});
+      setActiveListId('');
+      setViewState('dashboard');
+      setActiveTab('list');
+      setEditingItemId(null);
+      setListToDelete(null);
+      setShowNewListModal(false);
+      setShowRenameModal(false);
+      setShowClearListModal(false);
+      setShowBarcodeScanner(false);
+      setLegacyBackup(null);
+      pendingAiQueueRef.current = [];
+      if (pendingAiTimerRef.current !== null) {
+        window.clearTimeout(pendingAiTimerRef.current);
+        pendingAiTimerRef.current = null;
+      }
+      Object.keys(priceDebounceRef.current).forEach((k) => window.clearTimeout(priceDebounceRef.current[k]));
+      Object.keys(weightDebounceRef.current).forEach((k) => window.clearTimeout(weightDebounceRef.current[k]));
+      Object.keys(marketDebounceRef.current).forEach((k) => window.clearTimeout(marketDebounceRef.current[k]));
+      priceDebounceRef.current = {};
+      weightDebounceRef.current = {};
+      marketDebounceRef.current = {};
+    };
+
     const unsubAuth = onAuthStateChanged(auth, async (user) => {
       cleanupSubscriptions();
 
@@ -505,40 +547,41 @@ export default function App() {
 
       if (!user) {
         setAuthUser(null);
+        setAuthVerified(false);
         setAuthReady(true);
         setSyncStatus('idle');
-        setCloudListsMeta([]);
-        setCloudItemsByList({});
-        setCloudCompMeta([]);
-        setCloudCompMarkets({});
-        setCloudCatalog({});
+        resetSessionState();
+        return;
+      }
+
+      if (!user.emailVerified) {
+        setAuthUser(user);
+        setAuthVerified(false);
+        setAuthReady(true);
+        setSyncStatus('idle');
+        resetSessionState();
         return;
       }
 
       setAuthUser(user);
+      setAuthVerified(true);
       setAuthReady(true);
       setAuthError(null);
       setSyncStatus('syncing');
 
+      // Restore UI state scoped exclusively to this authenticated user
+      const savedActive = localStorage.getItem(`shopping-active-list-id:${user.uid}`);
+      const savedView = localStorage.getItem(`shopping-view-state:${user.uid}`);
+      setActiveListId(savedActive || '');
+      setViewState(savedView === 'items' && savedActive ? 'items' : 'dashboard');
+      setLegacyBackup(readLegacyBrowserBackup());
+
       try {
         await ensureUserProfile(user);
-        let localCatalog: Record<string, CatalogEntry> = {};
-        try {
-          const rawCatalog = localStorage.getItem('shopping-barcode-catalog');
-          if (rawCatalog) localCatalog = JSON.parse(rawCatalog);
-        } catch {
-          localCatalog = {};
-        }
-        await migrateLocalDataIfCloudEmpty(
-          user.uid,
-          localListsRef.current,
-          localComparisonsRef.current,
-          localCatalog
-        );
       } catch (err) {
         if (active) {
-          console.error('Auth/migration setup error:', err);
-          setAuthError('Não foi possível sincronizar com a nuvem. Verifique sua conexão e tente novamente.');
+          console.error('Auth profile setup error:', err);
+          setAuthError('Não foi possível sincronizar sua conta com a nuvem. Verifique sua conexão e tente novamente.');
           setSyncStatus('idle');
         }
         return;
@@ -609,27 +652,31 @@ export default function App() {
       Object.keys(weightDebounceRef.current).forEach((k) => window.clearTimeout(weightDebounceRef.current[k]));
       Object.keys(marketDebounceRef.current).forEach((k) => window.clearTimeout(marketDebounceRef.current[k]));
     };
-  }, []);
+  }, [authVerifyBump]);
 
-  const handleGoogleSignIn = async () => {
-    setIsSigningIn(true);
-    setAuthError(null);
+  const handleImportLegacyBackup = async () => {
+    if (!authUser || !legacyBackup || isImportingLegacy) return;
+    setIsImportingLegacy(true);
     try {
-      await signInWithGoogle();
-    } catch (err: unknown) {
-      const code = (err as { code?: string })?.code || '';
-      if (code === 'auth/popup-closed-by-user' || code === 'auth/cancelled-popup-request') {
-        // User dismissed popup manually
-      } else if (code === 'auth/popup-blocked') {
-        setAuthError('O navegador bloqueou a janela de login. Permita pop-ups e tente novamente.');
-      } else if (code === 'auth/unauthorized-domain') {
-        setAuthError('Domínio ainda não autorizado no Firebase Authentication. Adicione este domínio em Domínios autorizados.');
-      } else {
-        setAuthError('Não foi possível entrar com o Google. Verifique sua conexão e tente novamente.');
-      }
+      await migrateLocalDataIfCloudEmpty(
+        authUser.uid,
+        legacyBackup.lists,
+        legacyBackup.comparisons,
+        legacyBackup.catalog
+      );
+      clearLegacyBrowserBackup();
+      setLegacyBackup(null);
+    } catch (err) {
+      console.error('Legacy import error:', err);
+      setAuthError('Não foi possível importar os dados locais agora.');
     } finally {
-      setIsSigningIn(false);
+      setIsImportingLegacy(false);
     }
+  };
+
+  const handleDiscardLegacyBackup = () => {
+    clearLegacyBrowserBackup();
+    setLegacyBackup(null);
   };
 
   const handleSignOut = async () => {
@@ -642,20 +689,16 @@ export default function App() {
   };
 
   useEffect(() => {
-    localStorage.setItem('shopping-lists-data', JSON.stringify(localLists));
-  }, [localLists]);
+    if (authUser && authVerified && activeListId) {
+      localStorage.setItem(`shopping-active-list-id:${authUser.uid}`, activeListId);
+    }
+  }, [authUser, authVerified, activeListId]);
 
   useEffect(() => {
-    localStorage.setItem('shopping-active-list-id', activeListId);
-  }, [activeListId]);
-
-  useEffect(() => {
-    localStorage.setItem('shopping-view-state', viewState);
-  }, [viewState]);
-
-  useEffect(() => {
-    localStorage.setItem('shopping-list-comparisons', JSON.stringify(localComparisons));
-  }, [localComparisons]);
+    if (authUser && authVerified) {
+      localStorage.setItem(`shopping-view-state:${authUser.uid}`, viewState);
+    }
+  }, [authUser, authVerified, viewState]);
 
   useEffect(() => {
     localStorage.setItem('shopping-entry-mode', entryMode);
@@ -666,29 +709,20 @@ export default function App() {
   }, [autoCategorizeAI]);
 
   const createList = (name: string, budgetRaw?: string) => {
-    if (!name.trim()) return;
+    if (!name.trim() || !authUser) return;
     const normalized = (budgetRaw || '').replace(',', '.').replace(/[^0-9.]/g, '');
     const parsedBudget = parseFloat(normalized);
     const validBudget = !isNaN(parsedBudget) && parsedBudget > 0 ? parsedBudget : undefined;
     const newListId = crypto.randomUUID();
-    const newList: ShoppingList = {
-      id: newListId,
-      name: name.trim(),
-      items: [],
-      createdAt: new Date().toISOString(),
-      budget: validBudget,
-    };
+    const trimmedName = name.trim();
+    const createdAt = new Date().toISOString();
 
-    if (authUser) {
-      setCloudListsMeta((prev) => [
-        ...prev,
-        { id: newListId, name: newList.name, createdAt: newList.createdAt, budget: validBudget },
-      ]);
-      setCloudItemsByList((prev) => ({ ...prev, [newListId]: [] }));
-      void createShoppingListDoc(authUser.uid, newListId, newList.name, validBudget);
-    } else {
-      setLocalLists([...localLists, newList]);
-    }
+    setCloudListsMeta((prev) => [
+      ...prev,
+      { id: newListId, name: trimmedName, createdAt, budget: validBudget },
+    ]);
+    setCloudItemsByList((prev) => ({ ...prev, [newListId]: [] }));
+    void createShoppingListDoc(authUser.uid, newListId, trimmedName, validBudget);
 
     setActiveListId(newListId);
     setViewState('items');
@@ -698,17 +732,12 @@ export default function App() {
   };
 
   const updateListBudget = (id: string, budget?: number) => {
+    if (!authUser) return;
     const validBudget = budget && budget > 0 ? budget : undefined;
-    if (authUser) {
-      setCloudListsMeta((prev) =>
-        prev.map((list) => (list.id === id ? { ...list, budget: validBudget } : list))
-      );
-      void updateListBudgetDoc(authUser.uid, id, validBudget);
-    } else {
-      setLocalLists((prevLists) =>
-        prevLists.map((list) => (list.id === id ? { ...list, budget: validBudget } : list))
-      );
-    }
+    setCloudListsMeta((prev) =>
+      prev.map((list) => (list.id === id ? { ...list, budget: validBudget } : list))
+    );
+    void updateListBudgetDoc(authUser.uid, id, validBudget);
   };
 
   const deleteList = (id: string) => {
@@ -719,16 +748,12 @@ export default function App() {
   };
 
   const confirmDeleteList = () => {
-    if (!listToDelete) return;
+    if (!listToDelete || !authUser) return;
     const targetId = listToDelete.id;
     const nextLists = lists.filter(l => l.id !== targetId);
 
-    if (authUser) {
-      setCloudListsMeta((prev) => prev.filter((l) => l.id !== targetId));
-      void deleteShoppingListDoc(authUser.uid, targetId);
-    } else {
-      setLocalLists(nextLists);
-    }
+    setCloudListsMeta((prev) => prev.filter((l) => l.id !== targetId));
+    void deleteShoppingListDoc(authUser.uid, targetId);
 
     if (activeListId === targetId) {
       setActiveListId(nextLists[0]?.id || '');
@@ -740,18 +765,12 @@ export default function App() {
   };
 
   const renameList = (id: string, newName: string) => {
-    if (!newName.trim()) return;
+    if (!newName.trim() || !authUser) return;
     const trimmed = newName.trim();
-    if (authUser) {
-      setCloudListsMeta((prev) =>
-        prev.map((list) => (list.id === id ? { ...list, name: trimmed } : list))
-      );
-      void renameShoppingListDoc(authUser.uid, id, trimmed);
-    } else {
-      setLocalLists((prevLists) =>
-        prevLists.map((list) => (list.id === id ? { ...list, name: trimmed } : list))
-      );
-    }
+    setCloudListsMeta((prev) =>
+      prev.map((list) => (list.id === id ? { ...list, name: trimmed } : list))
+    );
+    void renameShoppingListDoc(authUser.uid, id, trimmed);
     setShowRenameModal(false);
   };
 
@@ -1475,7 +1494,7 @@ export default function App() {
 
   const addComparisonItem = (e: FormEvent) => {
     e.preventDefault();
-    if (!newCompItemName.trim()) return;
+    if (!newCompItemName.trim() || !authUser) return;
     
     const newItem: ComparisonItem = {
       id: crypto.randomUUID(),
@@ -1483,71 +1502,80 @@ export default function App() {
       markets: []
     };
     
-    if (authUser) {
-      setCloudCompMeta((prev) => [{ id: newItem.id, name: newItem.name, createdAtMs: Date.now() }, ...prev]);
-      setCloudCompMarkets((prev) => ({ ...prev, [newItem.id]: [] }));
-      void createComparisonDoc(authUser.uid, newItem.id, newItem.name);
-    } else {
-      setLocalComparisons([newItem, ...localComparisons]);
-    }
+    setCloudCompMeta((prev) => [{ id: newItem.id, name: newItem.name, createdAtMs: Date.now() }, ...prev]);
+    setCloudCompMarkets((prev) => ({ ...prev, [newItem.id]: [] }));
+    void createComparisonDoc(authUser.uid, newItem.id, newItem.name);
     setNewCompItemName('');
   };
 
   const addMarketToComparison = (itemId: string, marketName: string, price: number) => {
-    if (!marketName.trim() || isNaN(price)) return;
+    if (!marketName.trim() || isNaN(price) || !authUser) return;
     const newMarket: ComparisonMarket = {
       id: crypto.randomUUID(),
       name: marketName.trim(),
       price,
     };
 
-    if (authUser) {
-      setCloudCompMarkets((prev) => ({
-        ...prev,
-        [itemId]: [...(prev[itemId] || []), newMarket],
-      }));
-      void addComparisonMarketDoc(authUser.uid, itemId, newMarket.id, newMarket.name, newMarket.price);
-    } else {
-      setLocalComparisons(localComparisons.map(item => {
-        if (item.id === itemId) {
-          return {
-            ...item,
-            markets: [...item.markets, newMarket]
-          };
-        }
-        return item;
-      }));
-    }
+    setCloudCompMarkets((prev) => ({
+      ...prev,
+      [itemId]: [...(prev[itemId] || []), newMarket],
+    }));
+    void addComparisonMarketDoc(authUser.uid, itemId, newMarket.id, newMarket.name, newMarket.price);
   };
 
   const removeMarketFromComparison = (itemId: string, marketId: string) => {
-    if (authUser) {
-      setCloudCompMarkets((prev) => ({
-        ...prev,
-        [itemId]: (prev[itemId] || []).filter((m) => m.id !== marketId),
-      }));
-      void deleteComparisonMarketDoc(authUser.uid, itemId, marketId);
-    } else {
-      setLocalComparisons(localComparisons.map(item => {
-        if (item.id === itemId) {
-          return {
-            ...item,
-            markets: item.markets.filter(m => m.id !== marketId)
-          };
-        }
-        return item;
-      }));
-    }
+    if (!authUser) return;
+    setCloudCompMarkets((prev) => ({
+      ...prev,
+      [itemId]: (prev[itemId] || []).filter((m) => m.id !== marketId),
+    }));
+    void deleteComparisonMarketDoc(authUser.uid, itemId, marketId);
   };
 
   const removeComparisonItem = (id: string) => {
-    if (authUser) {
-      setCloudCompMeta((prev) => prev.filter((item) => item.id !== id));
-      void deleteComparisonDoc(authUser.uid, id);
-    } else {
-      setLocalComparisons(localComparisons.filter(item => item.id !== id));
-    }
+    if (!authUser) return;
+    setCloudCompMeta((prev) => prev.filter((item) => item.id !== id));
+    void deleteComparisonDoc(authUser.uid, id);
   };
+
+  if (!authReady) {
+    return (
+      <div className="min-h-screen relative text-neutral-900 font-sans flex items-center justify-center p-4">
+        <div className="fixed inset-0 z-0 pointer-events-none">
+          <img
+            src="/assets/aistudio/790432af-dcca-4bcf-b62a-dc73a80b54f9_ce80c479.png"
+            alt=""
+            aria-hidden="true"
+            className="w-full h-full object-cover object-center"
+          />
+          <div className="absolute inset-0 bg-gradient-to-b from-white/80 via-white/70 to-amber-50/80 backdrop-blur-[3px]" />
+        </div>
+        <AnimatePresence>
+          {showSplash && <SplashScreen durationMs={5000} onFinish={handleSplashFinish} />}
+        </AnimatePresence>
+        <div className="relative z-10 flex flex-col items-center gap-3 bg-white/90 px-6 py-5 rounded-3xl shadow-lg border border-neutral-100">
+          <Loader2 size={24} className="animate-spin text-orange-500" />
+          <p className="text-sm font-semibold text-neutral-700">Verificando sua conta...</p>
+        </div>
+      </div>
+    );
+  }
+
+  if (!authUser || !authVerified) {
+    return (
+      <>
+        <AnimatePresence>
+          {showSplash && <SplashScreen durationMs={5000} onFinish={handleSplashFinish} />}
+        </AnimatePresence>
+        <AuthScreen
+          unverifiedUser={authUser && !authVerified ? authUser : null}
+          onVerificationConfirmed={() => setAuthVerifyBump((n) => n + 1)}
+          externalError={authError}
+          onClearExternalError={() => setAuthError(null)}
+        />
+      </>
+    );
+  }
 
   return (
     <div className="min-h-screen relative text-neutral-900 font-sans selection:bg-orange-100 pb-32">
@@ -1589,86 +1617,66 @@ export default function App() {
           </motion.div>
           <h1 className="text-4xl font-bold tracking-tight mb-2">Lista de Compras</h1>
 
-          {/* Cloud Sync / Google Account Bar */}
-          {authReady && (
-            <div className="mt-4 flex flex-col items-center gap-2">
-              {authUser ? (
-                <div className="inline-flex items-center gap-2.5 bg-white/95 backdrop-blur-md border border-emerald-200 rounded-2xl px-3.5 py-2 shadow-xs">
-                  <span
-                    className={`w-2 h-2 rounded-full ${
-                      syncStatus === 'syncing' ? 'bg-amber-500 animate-pulse' : 'bg-emerald-500'
-                    }`}
-                  />
-                  <Cloud size={15} className="text-emerald-600 flex-shrink-0" />
-                  <span className="text-xs font-bold text-neutral-800 max-w-[180px] truncate">
-                    {authUser.displayName || authUser.email || 'Conta Google'}
-                  </span>
-                  <span className="text-[11px] font-semibold text-emerald-700 hidden sm:inline">
-                    {syncStatus === 'syncing' ? 'Sincronizando...' : 'Nuvem sincronizada'}
-                  </span>
-                  <button
-                    type="button"
-                    onClick={handleSignOut}
-                    className="ml-1 inline-flex items-center gap-1 text-xs font-bold text-neutral-500 hover:text-red-600 bg-neutral-100 hover:bg-red-50 px-2.5 py-1 rounded-xl transition-all"
-                    id="btn-sign-out"
-                    title="Sair da conta Google"
-                  >
-                    <LogOut size={13} /> Sair
-                  </button>
-                </div>
-              ) : (
+          {/* Individual Account Bar */}
+          <div className="mt-4 flex flex-col items-center gap-2">
+            <div className="inline-flex flex-wrap items-center justify-center gap-2.5 bg-white/95 backdrop-blur-md border border-emerald-200 rounded-2xl px-4 py-2 shadow-xs">
+              <ShieldCheck size={15} className="text-emerald-600 flex-shrink-0" />
+              <span className="text-xs font-bold text-neutral-800 max-w-[190px] truncate">
+                {authUser.displayName || authUser.email || 'Minha Conta'}
+              </span>
+              <span className="text-neutral-300" aria-hidden="true">·</span>
+              <span className="text-xs font-semibold text-emerald-700 inline-flex items-center gap-1">
+                <Cloud size={13} />
+                {syncStatus === 'syncing' ? 'Sincronizando...' : 'Lista individual'}
+              </span>
+              <button
+                type="button"
+                onClick={handleSignOut}
+                className="ml-1 min-h-[36px] inline-flex items-center gap-1 text-xs font-bold text-neutral-600 hover:text-red-600 bg-neutral-100 hover:bg-red-50 px-3 py-1 rounded-xl transition-all"
+                id="btn-sign-out"
+                title="Sair da conta"
+              >
+                <LogOut size={13} /> Sair
+              </button>
+            </div>
+
+            {authError && (
+              <div className="max-w-md bg-red-50 border border-red-200 text-red-700 rounded-2xl px-3.5 py-2 text-xs font-semibold flex items-center gap-2 shadow-xs">
+                <AlertTriangle size={14} className="text-red-500 flex-shrink-0" />
+                <span className="text-left">{authError}</span>
                 <button
                   type="button"
-                  onClick={handleGoogleSignIn}
-                  disabled={isSigningIn}
-                  className="inline-flex items-center gap-2 bg-white/95 hover:bg-white text-neutral-800 border border-neutral-200 hover:border-orange-300 rounded-2xl px-4 py-2 text-xs font-bold shadow-xs transition-all disabled:opacity-60"
-                  id="btn-google-sync"
+                  onClick={() => setAuthError(null)}
+                  className="text-red-400 hover:text-red-700 ml-1"
+                  aria-label="Fechar erro de autenticação"
                 >
-                  {isSigningIn ? (
-                    <Loader2 size={15} className="animate-spin text-orange-500" />
-                  ) : (
-                    <Cloud size={15} className="text-orange-500" />
-                  )}
-                  {isSigningIn ? 'Conectando...' : 'Sincronizar na nuvem com Google'}
+                  <X size={14} />
                 </button>
-              )}
-
-              {authError && (
-                <div className="max-w-md bg-red-50 border border-red-200 text-red-700 rounded-2xl px-3.5 py-2 text-xs font-semibold flex items-center gap-2 shadow-xs">
-                  <AlertTriangle size={14} className="text-red-500 flex-shrink-0" />
-                  <span className="text-left">{authError}</span>
-                  <button
-                    type="button"
-                    onClick={() => setAuthError(null)}
-                    className="text-red-400 hover:text-red-700 ml-1"
-                    aria-label="Fechar erro de autenticação"
-                  >
-                    <X size={14} />
-                  </button>
-                </div>
-              )}
+              </div>
+            )}
+          </div>
+          
+          {viewState === 'items' && lists.length > 0 && (
+            <div className="max-w-xs mx-auto mt-5 relative">
+              <div className="absolute inset-y-0 left-3 flex items-center pointer-events-none text-neutral-400">
+                <Store size={18} />
+              </div>
+              <input
+                type="text"
+                placeholder="Nome do Supermercado"
+                value={supermarketName}
+                onChange={(e) => setSupermarketName(e.target.value)}
+                className="w-full pl-10 pr-12 py-2 bg-white border border-neutral-200 rounded-full text-sm focus:outline-none focus:ring-2 focus:ring-orange-500/20 focus:border-orange-500 transition-all text-center font-medium shadow-sm"
+              />
+              <button 
+                onClick={() => setShowShareModal(true)}
+                className="absolute inset-y-0 right-2 flex items-center px-2 text-neutral-400 hover:text-orange-500 transition-colors"
+                title="Compartilhar"
+              >
+                <Share2 size={18} />
+              </button>
             </div>
           )}
-          
-          <div className="max-w-xs mx-auto mt-5 relative">
-            <div className="absolute inset-y-0 left-3 flex items-center pointer-events-none text-neutral-400">
-              <Store size={18} />
-            </div>
-            <input
-              type="text"
-              placeholder="Nome do Supermercado"
-              value={supermarketName}
-              onChange={(e) => setSupermarketName(e.target.value)}
-              className="w-full pl-10 pr-12 py-2 bg-white border border-neutral-200 rounded-full text-sm focus:outline-none focus:ring-2 focus:ring-orange-500/20 focus:border-orange-500 transition-all text-center font-medium shadow-sm"
-            />
-            <button 
-              onClick={() => setShowShareModal(true)}
-              className="absolute inset-y-0 right-2 flex items-center px-2 text-neutral-400 hover:text-orange-500 transition-colors"
-              title="Compartilhar"
-            >
-              <Share2 size={18} />
-            </button>
-          </div>
         </header>
 
         {/* Share Modal */}
@@ -1693,7 +1701,9 @@ export default function App() {
                     <Share2 size={32} />
                   </div>
                   <h2 className="text-2xl font-bold">Compartilhar App</h2>
-                  <p className="text-neutral-500 text-sm mt-2">Copie o link abaixo para acessar ou instalar o app em outro dispositivo.</p>
+                  <p className="text-neutral-500 text-sm mt-2">
+                    Copie o link abaixo para acessar ou instalar o app em outro dispositivo. Cada conta possui sua própria lista individual.
+                  </p>
                 </div>
 
                 <div className="flex items-center gap-2 p-2 bg-neutral-100 rounded-2xl border border-neutral-200 mb-6">
@@ -2006,19 +2016,60 @@ export default function App() {
 
         {activeTab === 'list' ? (
           viewState === 'dashboard' || lists.length === 0 ? (
-            <ListsDashboard
-              lists={lists}
-              activeListId={activeListId}
-              setActiveListId={setActiveListId}
-              setViewState={setViewState}
-              setShowNewListModal={setShowNewListModal}
-              setRenameListId={setRenameListId}
-              setRenameListName={setRenameListName}
-              setShowRenameModal={setShowRenameModal}
-              deleteList={deleteList}
-              onUpdateListBudget={updateListBudget}
-              formatCurrency={formatCurrency}
-            />
+            <div className="space-y-6">
+              {legacyBackup && syncStatus === 'synced' && cloudListsMeta.length === 0 && (
+                <div className="bg-white rounded-3xl border border-orange-200 shadow-sm p-5 space-y-3">
+                  <div className="flex items-start gap-3">
+                    <div className="w-10 h-10 rounded-2xl bg-orange-100 text-orange-600 flex items-center justify-center flex-shrink-0">
+                      <Cloud size={20} />
+                    </div>
+                    <div>
+                      <h3 className="text-sm font-bold text-neutral-900">
+                        Lista salva anteriormente neste navegador
+                      </h3>
+                      <p className="text-xs text-neutral-600 mt-0.5 leading-relaxed">
+                        Encontramos {legacyBackup.lists.length}{' '}
+                        {legacyBackup.lists.length === 1 ? 'lista' : 'listas'} ({legacyBackup.itemCount}{' '}
+                        {legacyBackup.itemCount === 1 ? 'produto' : 'produtos'}) salva localmente antes do cadastro. Deseja trazer para a sua conta ou descartar para manter apenas suas listas novas?
+                      </p>
+                    </div>
+                  </div>
+                  <div className="flex flex-wrap gap-2">
+                    <button
+                      type="button"
+                      onClick={handleImportLegacyBackup}
+                      disabled={isImportingLegacy}
+                      className="min-h-[42px] px-4 py-2 bg-neutral-900 hover:bg-neutral-800 text-white text-xs font-bold rounded-xl transition-all flex items-center gap-1.5 disabled:opacity-60"
+                    >
+                      {isImportingLegacy && <Loader2 size={14} className="animate-spin" />}
+                      Importar para minha conta
+                    </button>
+                    <button
+                      type="button"
+                      onClick={handleDiscardLegacyBackup}
+                      disabled={isImportingLegacy}
+                      className="min-h-[42px] px-4 py-2 bg-neutral-100 hover:bg-neutral-200 text-neutral-700 text-xs font-bold rounded-xl transition-all"
+                    >
+                      Descartar dados do navegador
+                    </button>
+                  </div>
+                </div>
+              )}
+
+              <ListsDashboard
+                lists={lists}
+                activeListId={activeListId}
+                setActiveListId={setActiveListId}
+                setViewState={setViewState}
+                setShowNewListModal={setShowNewListModal}
+                setRenameListId={setRenameListId}
+                setRenameListName={setRenameListName}
+                setShowRenameModal={setShowRenameModal}
+                deleteList={deleteList}
+                onUpdateListBudget={updateListBudget}
+                formatCurrency={formatCurrency}
+              />
+            </div>
           ) : (
             <>
               {/* Back button container with horizontal chips also available as subheader */}

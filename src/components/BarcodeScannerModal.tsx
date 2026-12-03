@@ -162,9 +162,10 @@ const lookupBarcodeProduct = async (
   defaultCategory: string,
   cloudCatalog?: Record<string, CatalogEntry>
 ): Promise<LookupResult> => {
-  const catalog = loadCatalog();
   const safeKey = code.replace(/[^a-zA-Z0-9_-]/g, '_').slice(0, 40);
-  const localHit = cloudCatalog?.[safeKey] || cloudCatalog?.[code] || catalog[code];
+  const localHit = cloudCatalog !== undefined
+    ? (cloudCatalog[safeKey] || cloudCatalog[code])
+    : loadCatalog()[code];
 
   if (localHit && localHit.name) {
     return {
@@ -624,8 +625,11 @@ export const BarcodeScannerModal: React.FC<BarcodeScannerModalProps> = ({
         imageUrl: productImage,
         updatedAt: new Date().toISOString(),
       };
-      saveToCatalog(scannedCode, catalogEntry);
-      onSaveCatalogEntry?.(scannedCode, catalogEntry);
+      if (onSaveCatalogEntry) {
+        onSaveCatalogEntry(scannedCode, catalogEntry);
+      } else {
+        saveToCatalog(scannedCode, catalogEntry);
+      }
     }
 
     onAddItem({
